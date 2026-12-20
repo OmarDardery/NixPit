@@ -1,11 +1,11 @@
-# Out-of-tree Linux kbuild Makefile for nixpit_virtmon.ko.
-# Kbuild reads obj-m to compile nixpit_virtmon.c into nixpit_virtmon.ko against KERNELDIR.
-obj-m += nixpit_virtmon.o
+# Out-of-tree Linux kbuild Makefile for nixpit_kvmstat.ko.
+# Kbuild reads obj-m to compile nixpit_kvmstat.c into nixpit_kvmstat.ko against KERNELDIR.
+obj-m += nixpit_kvmstat.o
 
 KERNELDIR ?= /lib/modules/$(shell uname -r)/build
 PWD := $(shell pwd)
 
-# Build nixpit_virtmon.ko using the target kernel's build system.
+# Build nixpit_kvmstat.ko using the target kernel's build system.
 all:
 	$(MAKE) -C $(KERNELDIR) M=$(PWD) modules
 

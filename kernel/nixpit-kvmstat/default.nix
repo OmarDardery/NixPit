@@ -1,11 +1,11 @@
-# Nix derivation that compiles nixpit_virtmon.ko against the exact NixOS kernel headers.
+# Nix derivation that compiles nixpit_kvmstat.ko against the exact NixOS kernel headers.
 # Using kernel.moduleBuildDependencies and kernelModuleMakeFlags ensures matching GCC,
 # KBUILD_OUTPUT, and module signing/compression flags for the pinned kernel version.
 { lib, stdenv, kernel, kernelModuleMakeFlags ? kernel.commonMakeFlags }:
 
 stdenv.mkDerivation {
-  pname = "nixpit-virtmon";
-  version = "1.0.0-${kernel.version}";
+  pname = "nixpit-kvmstat";
+  version = "2.0.0-${kernel.version}";
 
   src = ./.;
 
@@ -20,7 +20,7 @@ stdenv.mkDerivation {
   installTargets = [ "modules_install" ];
 
   meta = with lib; {
-    description = "NixPit Linux kernel module for virtualization activity monitoring";
+    description = "NixPit Linux kernel module for per-VM KVM statistics";
     license = licenses.gpl2Only;
     platforms = [ "x86_64-linux" ];
   };

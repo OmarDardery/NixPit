@@ -1,8 +1,8 @@
 {
   "version": 0,
   "tools": {
-    "nixpit-virtmon": {
-      "label": "Virtualization Monitor",
+    "nixpit-vmhealth": {
+      "label": "VM Health",
       "path": "index.html"
     }
   }
