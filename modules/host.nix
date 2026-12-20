@@ -1,13 +1,10 @@
-# modules/host.nix — NixOS Hypervisor Platform Configuration
+# modules/host.nix — NixPit host platform.
 #
-# What: Configures the base NixOS host with KVM/Libvirt virtualization, rootful
-#       Podman, Cockpit web UI (+ our custom plugins), the nixpit_virtmon.ko
-#       kernel module, and SOPS/Age secret decryption (sops-nix + nixpit-secrets).
-# How:  Declares NixOS options in a pure attrset (`config = { ... }`) so the
-#       NixOS module system builds systemd units, kernel modules, and firewall
-#       rules deterministically.
-# Why:  Separates the stable OS platform from dynamic workload repos loaded by
-#       modules/guest-loader.nix.
+# What: KVM/Libvirt (NixVirt) with the default NAT network and storage pool, rootful
+#       Podman, Cockpit with the NixPit panels, the nixpit_kvmstat.ko kernel module,
+#       sops-nix with the host Age identity, and the nixpit-repo/nixpit-secrets CLIs.
+# Why:  Separates the stable OS platform from workload repositories, which are pinned
+#       as flake inputs and compiled by modules/workloads.nix.
 
 { config, lib, pkgs, nixvirt, ... }:
 
@@ -28,43 +25,46 @@ let
     '';
   };
 
-  cockpit-homelab = mkCockpitPlugin {
-    pname = "cockpit-homelab";
-    version = "4.0.0";
+  cockpit-nixpit = mkCockpitPlugin {
+    pname = "cockpit-nixpit";
+    version = "5.0.0";
     src = ../cockpit;
-    dest = "homelab-gitops";
+    dest = "nixpit";
   };
 
-  cockpit-virtmon = mkCockpitPlugin {
-    pname = "cockpit-virtmon";
-    version = "1.0.0";
-    src = ../cockpit/virtmon;
-    dest = "nixpit-virtmon";
+  cockpit-vmhealth = mkCockpitPlugin {
+    pname = "cockpit-nixpit-vmhealth";
+    version = "2.0.0";
+    src = ../cockpit/vmhealth;
+    dest = "nixpit-vmhealth";
   };
 
-  # Compile nixpit_virtmon.ko against the exact kernelPackages configured on this host.
-  nixpit-virtmon = config.boot.kernelPackages.callPackage ../kernel/nixpit-virtmon { };
+  # Compile nixpit_kvmstat.ko against the exact kernelPackages configured on this host.
+  nixpit-kvmstat = config.boot.kernelPackages.callPackage ../kernel/nixpit-kvmstat { };
 in {
-  # Allow disabling the kernel monitor cleanly without removing the rest of NixPit.
-  options.services.nixpit.virtmon.enable = lib.mkEnableOption "NixPit kernel virtualization monitor" // {
-    default = true;
+  options.services.nixpit = {
+    stateDir = lib.mkOption {
+      type = lib.types.str;
+      default = "/var/lib/nixpit";
+      description = "Host-only NixPit state: repo registry, deploy keys, SSH config and Age key.";
+    };
+    kvmstat.enable = lib.mkEnableOption "the nixpit_kvmstat per-VM KVM statistics kernel module" // {
+      default = true;
+    };
   };
-
-  # Optionally import static network config created during host bootstrap if present.
-  imports = lib.optional (builtins.pathExists /var/lib/nixpit/network.nix) /var/lib/nixpit/network.nix;
 
   config = {
     nix.settings.experimental-features = [ "nix-command" "flakes" ];
 
-    # Build and auto-load KVM, vhost_net, tun, and our nixpit_virtmon.ko module at boot.
+    # Build and auto-load KVM, vhost_net, tun, and our nixpit_kvmstat.ko module at boot.
     # Nested virtualization options are set for both Intel and AMD via modprobe.d rather
     # than forcing kvm_intel/kvm_amd in boot.kernelModules (which fails on the other CPU).
-    boot.extraModulePackages = lib.optional cfg.virtmon.enable nixpit-virtmon;
+    boot.extraModulePackages = lib.optional cfg.kvmstat.enable nixpit-kvmstat;
     boot.kernelModules = [
       "kvm"
       "vhost_net"
       "tun"
-    ] ++ lib.optional cfg.virtmon.enable "nixpit_virtmon";
+    ] ++ lib.optional cfg.kvmstat.enable "nixpit_kvmstat";
     boot.extraModprobeConfig = ''
       options kvm_intel nested=1
       options kvm_amd nested=1
@@ -133,32 +133,22 @@ in {
     };
     sops.gnupg.sshKeyPaths = lib.mkDefault [];
 
-    # Create persistent directories for VM disks, encrypted secrets, and tmpfs runtime secrets.
+    # Host-only state. Deploy keys and the Age key never leave these 0700 directories.
     systemd.tmpfiles.rules = [
       "d /var/lib/libvirt/images 0711 root root -"
+      "d ${cfg.stateDir} 0700 root root -"
+      "d ${cfg.stateDir}/keys 0700 root root -"
+      "d ${cfg.stateDir}/ssh 0700 root root -"
       "d ${cfg.stateDir}/sops 0700 root root -"
       "d ${cfg.stateDir}/sops/age 0700 root root -"
-      "d ${cfg.stateDir}/secrets 0700 root root -"
-      "d /run/nixpit 0755 root root -"
-      "d /run/nixpit/secrets 0700 root root -"
+      "d /run/nixpit 0700 root root -"
     ];
 
-    # Decrypt host-managed SOPS secrets into tmpfs (/run/nixpit/secrets) before containers start.
-    systemd.services.nixpit-secrets = {
-      description = "NixPit SOPS secret management service";
-      wantedBy = [ "multi-user.target" ];
-      before = [ "podman.service" ];
-      after = [ "local-fs.target" ];
-      environment = {
-        NIXPIT_STATE_DIR = cfg.stateDir;
-        NIXPIT_RUNTIME_DIR = "/run/nixpit/secrets";
-      };
-      serviceConfig = {
-        Type = "oneshot";
-        RemainAfterExit = true;
-        ExecStart = "${cli.nixpit-secrets}/bin/nixpit-secrets sync";
-      };
-    };
+    # Per-repo SSH host aliases (`nixpit-<repo>`) written by `nixpit-repo render`, so both
+    # `nix flake update` and git use each repo's own deploy key without GIT_SSH_COMMAND.
+    programs.ssh.extraConfig = ''
+      Include ${cfg.stateDir}/ssh/config
+    '';
 
     # Enable Cockpit web control plane on port 9090 with VMs, Podman, and NixPit panels.
     services.cockpit = {
@@ -167,20 +157,8 @@ in {
       plugins = [
         pkgs.cockpit-machines
         pkgs.cockpit-podman
-        cockpit-homelab
-      ] ++ lib.optional cfg.virtmon.enable cockpit-virtmon;
-    };
-
-    programs.bash.interactiveShellInit = ''
-      [[ $- == *i* ]] && source ${pkgs.blesh}/share/blesh/ble.sh
-    '';
-
-    programs.git = {
-      enable = true;
-      config = {
-        user.name = "NixOS Hypervisor";
-        user.email = "hypervisor@homelab.local";
-      };
+        cockpit-nixpit
+      ] ++ lib.optional cfg.kvmstat.enable cockpit-vmhealth;
     };
 
     # Host CLI tools needed by Cockpit actions, Libvirt/QEMU, Podman Compose, and SOPS.

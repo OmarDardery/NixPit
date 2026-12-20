@@ -1,20 +1,18 @@
-# modules/mk-guest-loader.nix — Parameterized Pure Nix / Compose / Dockerfile & SOPS Compiler
+# modules/workloads.nix — Workload compiler for repositories pinned as flake inputs.
 #
-# What: Factory returning the NixOS workload loader module bound to a concrete `nixpitStateDir`.
-# How:  Accepts `nixpitStateDir` as an outer function argument (NOT a NixOS `_module.args`
-#       parameter) so dynamic `imports` can inspect repos without infinite recursion.
-# Why:  Host builds pass `"/var/lib/nixpit"` (via modules/guest-loader.nix); offline tests pass
-#       isolated `/nix/store` fixture directories.
+# What: Compiles `services.nixpit.workloads.{containers,vms}` plus each repository's
+#       `compose.yaml`/`docker-compose.yml`, standalone `Dockerfile` and `secrets/*.sops.env`
+#       into Podman, Libvirt (NixVirt), Caddy, firewall and sops-nix configuration.
+# How:  Repository sources arrive as locked store paths in `services.nixpit.repoSources`
+#       (set by `lib.repoModule` in flake.nix, which also imports each repo's Nix modules).
+#       Everything is read from the Nix store, so evaluation is pure and every deployed
+#       revision is recorded in the wrapper flake's flake.lock.
+# Why:  Validation is fail-closed: bad names, traversal, duplicate ports/domains or
+#       ambiguous secrets abort evaluation instead of producing a partial deployment.
 
-nixpitStateDir:
 { config, lib, pkgs, nixvirt, ... }:
 
 let
-  # Resolve state paths from module arg `nixpitStateDir` (specialArgs in tests, /var/lib/nixpit on host)
-  # so dynamic `imports` can inspect synced repos without triggering NixOS infinite recursion.
-  reposDir = "${nixpitStateDir}/repos";
-  secretsDir = "${nixpitStateDir}/secrets";
-
   identRegex = "^[a-zA-Z0-9][a-zA-Z0-9._-]*$";
   uuidRegex = "^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$";
   usbVpRegex = "^[0-9a-fA-F]{4}:[0-9a-fA-F]{4}$";
@@ -31,13 +29,6 @@ let
     if builtins.isString value && value != "" && !(lib.hasInfix ".." value) then value
     else throw "NixPit: invalid ${kind} path '${toString value}'";
 
-  # Load registered repo names from repos.json (empty list before any profile is added).
-  registry = "${nixpitStateDir}/repos.json";
-  repoNames =
-    if builtins.pathExists registry then
-      map (r: assertIdent "repository" (r.name or "")) (builtins.fromJSON (builtins.readFile registry))
-    else [];
-
   # Return sorted regular filenames inside `dir` ending with `suffix`.
   listDirWithSuffix = dir: suffix:
     if builtins.pathExists dir then
@@ -49,24 +40,24 @@ let
       in lib.sort (a: b: a < b) matched
     else [];
 
-  # Discover Nix modules, SOPS secret files, Compose stacks, and standalone Dockerfiles per repo.
-  repoData = map (name:
+  # Discover SOPS secret files, Compose stacks, and standalone Dockerfiles per locked repo source.
+  repoData = lib.mapAttrsToList (rawName: src:
     let
-      dir = "${reposDir}/${name}";
-      rootNix = lib.filter builtins.pathExists [ "${dir}/workloads.nix" "${dir}/default.nix" ];
-      subNix = map (f: "${dir}/nix/${f}") (listDirWithSuffix "${dir}/nix" ".nix");
-      secretFiles = listDirWithSuffix "${dir}/secrets" ".sops.env";
-      secretNames = map (f: assertIdent "secret" (lib.removeSuffix ".sops.env" f)) secretFiles;
-      hasCompose = builtins.pathExists "${dir}/compose.yaml" || builtins.pathExists "${dir}/docker-compose.yml";
-      hasDockerfile = builtins.pathExists "${dir}/Dockerfile";
+      name = assertIdent "repository" rawName;
+      dir = toString src;
+      composeFile =
+        if builtins.pathExists "${dir}/compose.yaml" then "compose.yaml"
+        else if builtins.pathExists "${dir}/docker-compose.yml" then "docker-compose.yml"
+        else null;
+      secretNames = map (f: assertIdent "secret" (lib.removeSuffix ".sops.env" f))
+        (listDirWithSuffix "${dir}/secrets" ".sops.env");
     in {
-      inherit name dir hasCompose secretNames;
-      hasStandaloneDockerfile = hasDockerfile && !hasCompose;
-      nixFiles = rootNix ++ subNix;
+      inherit name dir composeFile secretNames;
+      hasCompose = composeFile != null;
+      hasStandaloneDockerfile = builtins.pathExists "${dir}/Dockerfile" && composeFile == null;
     }
-  ) repoNames;
+  ) config.services.nixpit.repoSources;
 
-  repoNixImports = lib.concatMap (r: r.nixFiles) repoData;
   composeRepos = builtins.filter (r: r.hasCompose) repoData;
   dockerfileRepos = builtins.filter (r: r.hasStandaloneDockerfile) repoData;
 
@@ -76,10 +67,7 @@ let
     map (sec: {
       name = "nixpit/${r.name}/${sec}";
       value = {
-        sopsFile = builtins.path {
-          path = "${r.dir}/secrets/${sec}.sops.env";
-          name = "nixpit-${r.name}-${sec}.sops.env";
-        };
+        sopsFile = "${r.dir}/secrets/${sec}.sops.env";
         format = "dotenv";
         key = "";
         mode = "0400";
@@ -118,15 +106,14 @@ let
         else if builtins.length matchedRepos > 1 then
           throw "NixPit: ambiguous secret '${_secret}' found in repos (${builtins.concatStringsSep ", " matchedRepos}); set workloads.containers.${name}.repo"
         else null;
-      hostSopsFile = "${secretsDir}/${_secret}.sops.env";
-    in c // {
+    # Force validation of every field even when no secret/network/domain is used later.
+    in builtins.seq _secret (builtins.seq _repo (c // {
       image = _image;
       secretName = _secret;
       network = _net;
       domain = _dom;
       _sopsKey = sopsKey;
-      _hasHostSops = builtins.pathExists hostSopsFile;
-    }
+    }))
   ) wCfg.containers;
 
   # Validate declared VM options (UUID, vCPUs, memoryGiB, disk traversal, network, USB IDs).
@@ -265,14 +252,11 @@ let
     };
   };
 in {
-  # Import all Nix workload modules discovered in synced repositories (`workloads.nix`, `default.nix`, `nix/*.nix`).
-  imports = repoNixImports;
-
   options.services.nixpit = {
-    stateDir = lib.mkOption {
-      type = lib.types.str;
-      default = nixpitStateDir;
-      description = "Directory containing NixPit repository registry, checkouts, keys, and encrypted secrets.";
+    repoSources = lib.mkOption {
+      type = lib.types.attrsOf lib.types.str;
+      default = {};
+      description = "Locked workload repository sources (name -> store path), set by `lib.repoModule`.";
     };
     workloads = {
       containers = lib.mkOption {
@@ -310,14 +294,12 @@ in {
     };
 
     # Compile container definitions into Podman systemd units (`podman-<name>.service`).
-    # Secret resolution: 1) repo sops-nix (`/run/secrets/nixpit/<repo>/<secret>`) -> 2) host SOPS tmpfs.
+    # Secret resolution: repo sops-nix secret `/run/secrets/nixpit/<repo>/<secretName>`, if present.
     virtualisation.oci-containers = {
       backend = "podman";
       containers = lib.mapAttrs (name: c:
         let
-          autoSecret =
-            if c._sopsKey != null then [ config.sops.secrets.${c._sopsKey}.path ]
-            else lib.optional c._hasHostSops "/run/nixpit/secrets/${c.secretName}.env";
+          autoSecret = lib.optional (c._sopsKey != null) config.sops.secrets.${c._sopsKey}.path;
           netOpt = lib.optional (c.network != "") "--network=${c.network}";
         in {
           inherit (c) image cmd ports volumes environment dependsOn;
@@ -361,8 +343,7 @@ in {
     systemd.services =
       (lib.mapAttrs' (name: c:
         let
-          deps = lib.optional (lib.elem c.network customNetworks) "podman-network-${c.network}.service"
-            ++ lib.optional (c._sopsKey == null && c._hasHostSops) "nixpit-secrets.service";
+          deps = lib.optional (lib.elem c.network customNetworks) "podman-network-${c.network}.service";
         in lib.nameValuePair "podman-${name}" (lib.mkIf (deps != []) { requires = deps; after = deps; })
       ) validatedContainers)
       // (lib.listToAttrs (map (net: {
@@ -389,9 +370,11 @@ in {
             serviceConfig = {
               Type = "oneshot";
               RemainAfterExit = true;
+              # The source is a read-only store path that changes on every update, so pin the
+              # Compose project name; a changed path restarts the unit via switch-to-configuration.
               WorkingDirectory = r.dir;
-              ExecStart = "${pkgs.podman-compose}/bin/podman-compose up -d --build --remove-orphans";
-              ExecStop = "${pkgs.podman-compose}/bin/podman-compose down";
+              ExecStart = "${pkgs.podman-compose}/bin/podman-compose -p nixpit-${r.name} -f ${r.dir}/${r.composeFile} up -d --build --remove-orphans";
+              ExecStop = "${pkgs.podman-compose}/bin/podman-compose -p nixpit-${r.name} -f ${r.dir}/${r.composeFile} down";
             } // lib.optionalAttrs (builtins.hasAttr composeSecretKey repoSopsSecrets) {
               EnvironmentFile = [ config.sops.secrets.${composeSecretKey}.path ];
             };
