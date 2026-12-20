@@ -2,27 +2,34 @@
 
 ## Goal and invariants
 
-NixPit is a reproducible hypervisor appliance, not another independent hypervisor UI. Native Cockpit panels are for observation and operational actions; durable workload changes flow through Git. The host repo supplies platform modules, and external workload repos supply JSON/Compose/Dockerfiles. Runtime state and secrets stay on the host. There is no dependency on Incus, Portainer or Arcane.
+NixPit is a template for NixOS home servers and hypervisors managed from Cockpit. Users declare workloads in their own Git repositories; NixPit pins each repository as a flake input and deploys it. Cockpit is the only web control plane; there is no Incus, Portainer or Arcane.
 
 | Layer | Responsibility |
 |---|---|
-| Host | NixOS, boot/hardware, KVM/Libvirt, Podman, Cockpit, Caddy, Git reconciliation |
-| Workloads | Declarative containers, VM definitions, Compose stacks, local Dockerfile builds |
-| Control plane | Onboarding, repository registration, visual editors, USB discovery, raw editor, status, logs, Git and deployment operations |
-| Local state | Deploy credentials, env files (0600 in 0700 directory), persistent volumes, VM disks, registry and deployment history |
+| Host (`modules/host.nix`) | NixOS, KVM/Libvirt via NixVirt, Podman, Cockpit, sops-nix, `nixpit_kvmstat.ko`, CLIs |
+| Wrapper flake (`/etc/nixpit`) | Generated from the repo registry; `flake.lock` records every deployed revision; local git history |
+| Workload repos | Plain NixOS modules, Compose files, Dockerfiles, SOPS-encrypted env files |
+| Compiler (`modules/workloads.nix`) | Validates and compiles workloads into Podman, Libvirt, Caddy, firewall and sops-nix config |
+| Control plane (`cockpit/`) | Repo list, add/remove, deploy keys, Update / Update all / Update system / Rollback, secrets, VM Health |
+| Host state (`/var/lib/nixpit`, 0700) | Repo registry, deploy keys, SSH aliases and known hosts, Age identity, last update status |
 
-## Desired deployment transaction
+## Deployment transaction (implemented in `nixpit-repo`)
 
-1. Register explicit repository, branch and identity; authenticate against verified SSH host keys. Clone into staging, not an active workload path.
-2. Validate schemas, unique names, ports, paths, domain ownership, VM disk/network prerequisites and Compose definitions. Reject symlinks escaping the repo and unsafe identifiers. Treat trusted workload definitions as root-equivalent.
-3. Show staged/unstaged/untracked diffs; stage an explicit allowlist of workload files and exclude secrets. Push fast-forward only.
-4. Resolve immutable host and workload revisions, snapshot the candidate and build NixOS. Do not change the active deployment on validation failure.
-5. Activate under a shared lock, reconcile Compose and VMs, verify actual health, record commit IDs and generation only after success. Failed activation restores previous deployment pointer and generation. Keep previous snapshots and generations for rollback.
-6. Optional 15-minute sync follows the same transaction; no rebase or overwrite of dirty worktrees. Persist toggle and surface failures.
+1. Under one host-wide `flock`, render `flake.nix` and SSH aliases from the registry.
+2. `nix flake update repo-<name>…` (or `nixpit` for Update system) fetches the branch heads over each repo's deploy key.
+3. `nixos-rebuild build`, then `switch`. On any failure, restore the previous `flake.lock`; a failed switch also switches back to the previous generation. Record the result in `status.json`.
+4. On success, commit `flake.nix`, `flake.lock` and `host.json` to the local git history of `/etc/nixpit`.
+5. Rollback switches to the previous generation and restores the lock from the previous commit. Neither step touches volumes or VM disks.
+
+Auto-sync stays disabled until health checks after switch are implemented.
 
 ## Workload contract
 
-`guests.json` describes OCI images, command, published ports, volumes, environment (nonsecret), named secrets, dependencies, optional Podman network, USB serial paths and domain; VM fields include UUID, vCPU, memory, existing disk, network, USB vendor/product IDs and active state. Compose YAML and referenced Dockerfiles remain standard, not rewritten into Nix syntax. A standalone Dockerfile must be referenced by Compose or a future explicit build declaration. Bind mount creation must be restricted to approved data roots; explicit public TCP/UDP firewall mappings and loopback-only defaults should be supported. Caddy local `.home.arpa` names require LAN DNS; public HTTPS requires valid DNS and ACME reachability. VM storage pools, disks and networks must be provisioned or validated before activation.
+Repo Nix modules set `services.nixpit.workloads.containers.<name>` (image, ports, volumes, network, domain, env, dependsOn, USB devices, `secretName`, `repo`) and `services.nixpit.workloads.vms.<name>` (UUID, vCPUs, memory, existing disk, network, USB vendor:product IDs, active), or any NixOS option. Compose files and Dockerfiles stay standard and are run from the locked store path under a stable project name (`nixpit-<repo>`). Bind-mount directories are created only under approved data roots; public TCP/UDP ports open the firewall; loopback bindings do not. Duplicate ports or domains, bad identifiers, path traversal and ambiguous secrets fail evaluation.
+
+## Kernel module
+
+See [kernel-module.md](kernel-module.md).
 
 ## Release gates (not yet complete)
 
