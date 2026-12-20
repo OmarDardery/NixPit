@@ -2,7 +2,7 @@
 <html>
 <head>
   <meta charset="utf-8">
-  <title>NixPit Workloads</title>
+  <title>NixPit</title>
   <script src="../base1/cockpit.js"></script>
   <link rel="stylesheet" href="theme.css">
 </head>
@@ -14,17 +14,12 @@
           <svg width="16" height="16" viewBox="0 0 16 16" fill="currentColor"><path d="M8 1.5L15 14H1L8 1.5z"/></svg>
         </span>
         <span>NixPit</span>
-        <span class="pill" id="stat-git"><span class="dot"></span><span>...</span></span>
+        <span class="pill" id="last-status"><span class="dot"></span><span>…</span></span>
       </div>
       <div class="row">
-        <select id="repo-select" title="Active Repo Profile"></select>
-        <button id="btn-sync">Pull / Sync</button>
-        <button id="btn-diff">Diff</button>
-        <input id="commit-msg" placeholder="Commit message..." size="16" />
-        <button id="btn-push">Commit &amp; Push</button>
-        <button id="btn-validate" class="warn">Validate</button>
-        <button id="btn-deploy" class="primary">Deploy</button>
-        <button id="btn-rollback" class="danger">Rollback</button>
+        <button id="btn-update-all" class="primary" title="Pull the newest commit of every repo and deploy">Update all</button>
+        <button id="btn-update-system" class="warn" title="Update the NixPit platform and nixpkgs, then deploy">Update system</button>
+        <button id="btn-rollback" class="danger" title="Switch to the previous OS generation">Rollback</button>
       </div>
     </div>
   </header>
@@ -32,185 +27,61 @@
   <main class="container">
     <div class="telemetry-strip">
       <div class="row" style="gap: 1.25rem;">
-        <span class="telemetry-item">Generation <strong id="stat-gen">...</strong></span>
-        <span class="telemetry-item">Root Disk <strong id="stat-disk">...</strong></span>
-        <span class="telemetry-item">Nix Store <strong id="stat-store">...</strong></span>
+        <span class="telemetry-item">Generation <strong id="stat-gen">…</strong></span>
+        <span class="telemetry-item">Platform <strong id="stat-platform" class="mono">…</strong></span>
+        <span class="telemetry-item">nixpkgs <strong id="stat-nixpkgs" class="mono">…</strong></span>
+        <span class="telemetry-item">Last update <strong id="stat-last">…</strong></span>
       </div>
-      <button id="btn-gc" class="sm" title="Collect unreachable store paths; keep generations">Garbage Collect</button>
     </div>
 
-    <div id="onboarding" class="card" style="display: none; border-color: rgba(50, 145, 255, 0.35);">
-      <h3>Get Started</h3>
-      <ol class="muted" style="margin: 0; padding-left: 1.2rem; line-height: 1.85;">
-        <li id="step-profile">Open <strong>Profiles</strong> to add a repository and copy its generated SSH deploy key.</li>
-        <li id="step-sync">Click <strong>Pull / Sync</strong> to clone <code>.nix</code> modules, <code>compose.yaml</code>, <code>Dockerfile</code>, and SOPS secrets.</li>
-        <li>Add workloads &amp; env vars (encrypted via <code>sops-nix</code>), <strong>Commit &amp; Push</strong>, then click <strong>Deploy</strong>.</li>
-      </ol>
-    </div>
-
-    <nav class="tabs">
-      <button class="tab active" data-tab="tab-guests">Workloads</button>
-      <button class="tab" data-tab="tab-vms">VMs</button>
-      <button class="tab" data-tab="tab-secrets">Secrets</button>
-      <button class="tab" data-tab="tab-code">Editor</button>
-      <button class="tab" data-tab="tab-settings">Profiles</button>
-    </nav>
-
-    <section id="tab-guests" class="panel active">
-      <div class="card">
-        <div class="row between" style="margin-bottom: 0.8rem;">
-          <h3>Declared Workloads (<code>nix/*.nix</code> · Compose · Dockerfile)</h3>
-          <button id="btn-refresh-status" class="sm">Refresh</button>
-        </div>
-        <div id="guest-cards" class="grid"></div>
+    <section class="card">
+      <div class="row between">
+        <h3>Repositories</h3>
+        <span class="muted">Each repo is a pinned flake input. <strong>Update</strong> fetches its branch head and deploys; failures keep the previous revision.</span>
       </div>
-
-      <div class="card">
-        <h3>Container Declaration (<code>nix/&lt;name&gt;.nix</code> + SOPS Env Vars)</h3>
-        <div class="form-grid">
-          <div><label>Service Name</label><input id="f-name" class="full" placeholder="homeassistant" /></div>
-          <div><label>OCI Image</label><input id="f-image" class="full" placeholder="ghcr.io/home-assistant/home-assistant:stable" /></div>
-          <div><label>Ports (comma-separated)</label><input id="f-ports" class="full" placeholder="8080:80, 127.0.0.1:3000:3000" /></div>
-          <div><label>Volumes (comma-separated)</label><input id="f-volumes" class="full" placeholder="/var/lib/app:/data" /></div>
-          <div><label>Podman Network (optional)</label><input id="f-network" class="full" placeholder="app-net" /></div>
-          <div><label>Caddy Domain (optional)</label><input id="f-domain" class="full" placeholder="app.home.arpa" /></div>
-          <div><label>Secret Name (defaults to Service Name)</label><input id="f-secret" class="full" placeholder="app" /></div>
-          <div>
-            <label>Serial USB (<code>/dev/serial/by-id</code>)</label>
-            <div class="row">
-              <select id="usb-picker" style="flex:1;"></select>
-              <button id="btn-add-usb" type="button" class="sm">+ Attach</button>
-              <button id="btn-scan-usb" type="button" class="sm">Scan</button>
-            </div>
-            <input id="f-usb" class="full" placeholder="/dev/serial/by-id/..." style="margin-top:0.4rem;" />
-          </div>
-          <div class="span-2">
-            <div class="row between" style="margin-bottom: 0.4rem;">
-              <label style="margin:0;">Environment Variables (encrypted with SOPS into <code>secrets/&lt;secret&gt;.sops.env</code>)</label>
-              <button id="btn-add-container-env" type="button" class="sm">+ Add Env Var</button>
-            </div>
-            <div id="container-env-rows"></div>
-          </div>
-        </div>
-        <div class="row">
-          <button id="btn-save-guest" class="primary">Save Container (.nix + SOPS)</button>
-          <button id="btn-save-push-guest">Save &amp; Push</button>
-        </div>
+      <div class="table-wrap">
+        <table>
+          <thead><tr><th>Name</th><th>Source</th><th>Branch</th><th>Deployed revision</th><th></th></tr></thead>
+          <tbody id="repo-rows"><tr><td colspan="5" class="muted">Loading…</td></tr></tbody>
+        </table>
       </div>
     </section>
 
-    <section id="tab-vms" class="panel">
-      <div class="card">
-        <h3>KVM Virtual Machine (<code>nix/&lt;name&gt;.nix</code>)</h3>
-        <div class="form-grid">
-          <div><label>VM Name</label><input id="vm-name" class="full" placeholder="iot-gateway" /></div>
-          <div>
-            <label>UUID</label>
-            <div class="row">
-              <input id="vm-uuid" style="flex:1;" placeholder="auto-generated UUID" />
-              <button id="btn-gen-uuid" type="button">Generate</button>
-            </div>
-          </div>
-          <div><label>vCPUs</label><input id="vm-vcpus" type="number" min="1" value="2" class="full" /></div>
-          <div><label>Memory (GiB)</label><input id="vm-mem" type="number" min="1" value="2" class="full" /></div>
-          <div><label>Disk Volume (pool volume or absolute path)</label><input id="vm-disk" class="full" placeholder="debian-13.qcow2" /></div>
-          <div><label>Network / Bridge</label><input id="vm-net" class="full" value="default" placeholder="default or br0" /></div>
-          <div class="span-2">
-            <label>USB Passthrough (<code>lsusb</code> Vendor:Product IDs)</label>
-            <div class="row">
-              <select id="lsusb-picker" style="flex:1;"></select>
-              <button id="btn-add-vm-usb" type="button" class="sm">+ Attach USB</button>
-              <button id="btn-scan-lsusb" type="button" class="sm">Scan lsusb</button>
-            </div>
-            <input id="vm-usb" class="full" placeholder="0bda:8812, 10c4:ea60" style="margin-top:0.4rem;" />
-          </div>
-        </div>
-        <div class="row">
-          <button id="btn-save-vm" class="primary">Save VM (.nix)</button>
-          <button id="btn-save-push-vm">Save &amp; Push</button>
-        </div>
+    <section class="card">
+      <h3>Add repository</h3>
+      <div class="form-grid">
+        <label>Name<input id="add-name" placeholder="media" pattern="[a-zA-Z0-9][a-zA-Z0-9_-]*"></label>
+        <label>Branch<input id="add-branch" value="main"></label>
+        <label class="span-2">Git URL<input id="add-url" placeholder="git@github.com:you/homelab-media.git"></label>
+      </div>
+      <button id="btn-add">Add</button>
+      <div id="add-result" class="muted" style="margin-top: 0.75rem;"></div>
+    </section>
+
+    <section class="card">
+      <div class="row between">
+        <h3>Secrets</h3>
+        <span class="muted">Stored SOPS-encrypted in <code>secrets/&lt;name&gt;.sops.env</code> of the repo; decrypted only into RAM on the host.</span>
+      </div>
+      <div class="row" style="margin-bottom: 0.75rem;">
+        <select id="sec-repo"></select>
+        <button id="btn-sec-load" class="sm">Load</button>
+        <select id="sec-name"></select>
+        <input id="sec-new" placeholder="new secret name" size="16">
+      </div>
+      <textarea id="sec-body" rows="6" placeholder="KEY=VALUE per line" spellcheck="false"></textarea>
+      <div class="row" style="margin-top: 0.75rem;">
+        <button id="btn-sec-save" class="primary">Encrypt, push &amp; update</button>
+        <button id="btn-sec-delete" class="danger">Delete secret</button>
+        <span class="muted" id="sec-key"></span>
       </div>
     </section>
 
-    <section id="tab-secrets" class="panel">
-      <div class="card">
-        <div class="row between" style="margin-bottom: 0.5rem;">
-          <h3>Host Age Identity (<code>sops-nix</code>)</h3>
-          <div class="row">
-            <button id="btn-copy-age" class="sm">Copy Age Key</button>
-            <button id="btn-copy-sops-yaml" class="sm">Copy .sops.yaml</button>
-            <button id="btn-init-sops-yaml" class="sm warn">Init .sops.yaml in Repo</button>
-          </div>
-        </div>
-        <code id="age-pubkey">Loading...</code>
-        <div id="sops-summary" class="muted" style="margin-top: 0.5rem;"></div>
-      </div>
-
-      <div class="card">
-        <div class="row between" style="margin-bottom: 0.75rem;">
-          <div class="row">
-            <select id="secret-select"></select>
-            <input id="new-secret-name" placeholder="app, compose, dockerfile..." />
-            <button id="btn-new-secret">+ New</button>
-          </div>
-          <div class="row">
-            <button id="btn-save-secret" class="primary">Encrypt &amp; Save</button>
-            <button id="btn-save-push-secret">Encrypt &amp; Push</button>
-            <button id="btn-del-secret" class="danger">Delete</button>
-          </div>
-        </div>
-        <p id="secret-path-note" class="muted" style="margin-top: 0;">
-          Select a repository secret or create one. Stored encrypted in <code>secrets/&lt;name&gt;.sops.env</code> inside Git and decrypted by <code>sops-nix</code> into RAM at <code>/run/secrets/nixpit/&lt;repo&gt;/&lt;name&gt;</code>.
-        </p>
-        <div id="env-rows"></div>
-        <button id="btn-add-env-row" class="sm" style="margin-top: 0.6rem;">+ Add Variable</button>
-      </div>
+    <section class="card">
+      <div class="row between"><h3>Output</h3><button id="btn-clear" class="sm">Clear</button></div>
+      <pre id="logs"></pre>
     </section>
-
-    <section id="tab-code" class="panel">
-      <div class="card">
-        <div class="row between" style="margin-bottom: 0.65rem;">
-          <div class="row">
-            <select id="file-select"></select>
-            <input id="new-nix-file" placeholder="nix/my-app.nix" size="16" />
-            <button id="btn-new-nix-file" class="sm">+ New .nix</button>
-          </div>
-          <div class="row">
-            <button id="btn-save-raw" class="primary">Save File</button>
-            <button id="btn-save-push-raw">Save &amp; Push</button>
-          </div>
-        </div>
-        <textarea id="raw-editor" spellcheck="false"></textarea>
-      </div>
-    </section>
-
-    <section id="tab-settings" class="panel">
-      <div class="card">
-        <h3>Repository Profiles (Dedicated SSH Keygen per Profile)</h3>
-        <div class="form-grid">
-          <div><label>Profile Name</label><input id="new-repo-name" class="full" placeholder="homelab-prod" /></div>
-          <div><label>Branch</label><input id="new-repo-branch" class="full" value="main" placeholder="main" /></div>
-          <div class="span-2">
-            <label>Git Repository URL (SSH or HTTPS)</label>
-            <div class="row">
-              <input id="new-repo-url" placeholder="git@github.com:user/nixpit-workloads.git" style="flex: 1;" />
-              <button id="btn-add-repo" class="primary">+ Add Profile &amp; Key</button>
-            </div>
-          </div>
-        </div>
-        <div id="repo-list"></div>
-      </div>
-    </section>
-
-    <div class="card">
-      <div class="row between" style="margin-bottom: 0.5rem;">
-        <span class="muted">Command Output</span>
-        <button id="btn-clear-logs" class="sm">Clear</button>
-      </div>
-      <pre id="logs">Ready.</pre>
-    </div>
   </main>
-
   <div id="toasts" class="toast-wrap"></div>
   <script src="app.js"></script>
 </body>

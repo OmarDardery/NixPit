@@ -1,456 +1,375 @@
 #!/usr/bin/env bash
-# nixpit-repo — Per-profile SSH Git keygen and pure Nix/Compose/Dockerfile/SOPS repo manager.
+# nixpit-repo — register workload repositories and update the host from them.
 #
-# What: Manages Git repo profiles in repos.json, generates an isolated ed25519
-#       SSH deploy key per profile, clones/syncs/inspects/diffs/pushes workload configs.
-# How:  Uses atomic temp-file writes for repos.json, checks Nix syntax with
-#       `nix-instantiate --parse`, passes per-profile GIT_SSH_COMMAND (`IdentitiesOnly=yes`),
-#       and blocks plaintext .env files or tampered SOPS files from being pushed.
-# Why:  Isolates deploy credentials per repo and keeps external workload repos
-#       100% standard Nix / Compose / Dockerfile / SOPS ciphertext.
+# What: Keeps the repo registry (`$STATE_DIR/repos.json`), one ed25519 deploy key per repo,
+#       and renders the wrapper flake (`$FLAKE_DIR/flake.nix`) in which every repo is a
+#       `flake = false` input. `update` pins new revisions in flake.lock and rebuilds.
+# How:  Every mutating command holds one shared lock. Updates are transactional: the
+#       previous flake.lock is restored if locking, building or switching fails, and a
+#       failed switch also rolls the system back to the previous generation. Successful
+#       updates are committed to the local git history of $FLAKE_DIR.
+# Why:  The deployed state is exactly "flake.lock + host config", so every revision the
+#       host ran is recorded, and SSH keys stay in host state, never in Git or the store.
 
 set -euo pipefail
 
 STATE_DIR="${NIXPIT_STATE_DIR:-/var/lib/nixpit}"
+FLAKE_DIR="${NIXPIT_FLAKE_DIR:-/etc/nixpit}"
+LOCK_FILE="${NIXPIT_LOCK_FILE:-/run/nixpit/lock}"
+REBUILD="${NIXPIT_REBUILD:-nixos-rebuild}"
+LOCK_TIMEOUT="${NIXPIT_LOCK_TIMEOUT:-600}"
+HOST_CONFIG="${NIXPIT_HOST_CONFIG:-/etc/nixos/configuration.nix}"
 REPOS_FILE="${STATE_DIR}/repos.json"
-REPOS_DIR="${STATE_DIR}/repos"
 KEYS_DIR="${STATE_DIR}/keys"
-KNOWN_HOSTS="${STATE_DIR}/ssh_known_hosts"
+SSH_DIR="${STATE_DIR}/ssh"
+STATUS_FILE="${STATE_DIR}/status.json"
+HOST_FILE="${FLAKE_DIR}/host.json"
+NIX=(nix --extra-experimental-features 'nix-command flakes')
 
-# Print an error message to stderr and exit non-zero (fail-closed helper).
 die() {
   echo "nixpit-repo: $*" >&2
   exit 1
 }
 
-# Reject profile names that could cause path traversal or break systemd unit naming.
+# Names become flake input names, unit names and file names.
 validate_name() {
-  local name="$1"
-  [[ "$name" =~ ^[a-zA-Z0-9][a-zA-Z0-9._-]*$ ]] || die "invalid profile name '$name'"
+  [[ "$1" =~ ^[a-zA-Z0-9][a-zA-Z0-9_-]*$ && ${#1} -le 48 ]] || die "invalid repo name '$1'"
 }
 
-# Reject empty branch names, whitespace, or ".." traversal in ref names.
 validate_branch() {
-  local branch="$1"
-  [[ -n "$branch" && "$branch" =~ ^[a-zA-Z0-9._/-]+$ && "$branch" != *".."* && "$branch" != /* && "$branch" != */ ]] || die "invalid branch '$branch'"
+  [[ "$1" =~ ^[a-zA-Z0-9._/-]+$ && "$1" != *..* && "$1" != /* && "$1" != */ ]] || die "invalid branch '$1'"
 }
 
-# Allow only SSH, HTTPS, or local filesystem repository URLs without spaces.
+# URLs are embedded in generated Nix and SSH config, so allow a strict character set only.
 validate_url() {
-  local url="$1"
-  [[ -n "$url" && ! "$url" =~ [[:space:]] ]] || die "invalid repository url"
-  [[ "$url" =~ ^(git@[a-zA-Z0-9._-]+:|ssh://|https://|file:///|/) ]] || die "unsupported repository url '$url'"
+  [[ "$1" =~ ^[A-Za-z0-9._~:/@+-]+$ ]] || die "unsupported characters in url '$1'"
+  [[ "$1" =~ ^(git@[A-Za-z0-9._-]+:[A-Za-z0-9._/~+-]+|ssh://[A-Za-z0-9._-]+@[A-Za-z0-9._-]+(:[0-9]+)?/[A-Za-z0-9._/~+-]+|https://[A-Za-z0-9._-]+(:[0-9]+)?/[A-Za-z0-9._/~+-]+|file:///[A-Za-z0-9._/~+-]+)$ ]] \
+    || die "unsupported repository url '$1' (use git@host:path, ssh://user@host/path, https:// or file:///)"
 }
 
-# Initialize state directories with 0700 permissions on keys/ and an empty repos.json array.
 ensure_dirs() {
-  install -d -m 0755 "${STATE_DIR}" "${REPOS_DIR}"
-  install -d -m 0700 "${KEYS_DIR}"
-  if [[ ! -f "${REPOS_FILE}" ]]; then
-    atomic_write "${REPOS_FILE}" 0644 '[]'
-  fi
+  install -d -m 0700 "$STATE_DIR" "$KEYS_DIR" "$SSH_DIR"
+  [[ -f "$REPOS_FILE" ]] || atomic_write "$REPOS_FILE" 0600 '[]'
 }
 
-# Write `content` to a temporary file in the target directory, chmod, and atomically rename.
+# Write via a temp file in the target directory and rename, so readers never see partial files.
 atomic_write() {
-  local target="$1"
-  local mode="$2"
-  local content="$3"
-  local tmp
+  local target="$1" mode="$2" content="$3" tmp
   tmp="$(mktemp "${target}.tmp.XXXXXX")"
   chmod "$mode" "$tmp"
   printf '%s\n' "$content" > "$tmp"
   mv -f "$tmp" "$target"
 }
 
-# Build GIT_SSH_COMMAND pinned to this profile's private key and isolated known_hosts file.
-ssh_cmd_for() {
-  local key_path="$1"
-  printf 'ssh -i %s -o IdentitiesOnly=yes -o UserKnownHostsFile=%s -o StrictHostKeyChecking=accept-new' \
-    "$key_path" "$KNOWN_HOSTS"
+# Serialize every mutating command (also used by the Cockpit panel and nixpit-secrets).
+with_lock() {
+  install -d -m 0700 "$(dirname "$LOCK_FILE")"
+  exec 9>"$LOCK_FILE"
+  flock -w "$LOCK_TIMEOUT" 9 || die "another NixPit operation is still running"
+  "$@"
 }
 
-# Run nix-instantiate cleanly even inside sandboxed builds without nix-daemon.
-run_nix_instantiate() {
-  local nix_state="${TMPDIR:-/tmp}/nixpit-nix-state"
-  install -d -m 0700 "$nix_state"
-  NIX_REMOTE="" NIX_STATE_DIR="$nix_state" nix-instantiate "$@"
+repo_field() {
+  jq -er --arg n "$1" --arg f "$2" '.[] | select(.name == $n) | .[$f] // empty' "$REPOS_FILE"
 }
 
-# Verify Nix syntax on every discovered `.nix` workload module in `dir`.
-validate_repo_nix() {
-  local dir="$1"
-  local f
-  for f in "${dir}/workloads.nix" "${dir}/default.nix"; do
-    if [[ -f "$f" ]]; then
-      run_nix_instantiate --parse "$f" >/dev/null || die "invalid Nix syntax in $f"
-    fi
-  done
-  if [[ -d "${dir}/nix" ]]; then
-    while IFS= read -r -d '' f; do
-      run_nix_instantiate --parse "$f" >/dev/null || die "invalid Nix syntax in $f"
-    done < <(find "${dir}/nix" -maxdepth 1 -type f -name '*.nix' -print0 | sort -z)
+repo_exists() {
+  jq -e --arg n "$1" 'any(.[]; .name == $n)' "$REPOS_FILE" >/dev/null
+}
+
+# Split an SSH url into "user host port path"; prints nothing for non-SSH urls.
+ssh_parts() {
+  local url="$1"
+  if [[ "$url" =~ ^git@([^:]+):(.+)$ ]]; then
+    printf '%s %s %s %s\n' git "${BASH_REMATCH[1]}" 22 "${BASH_REMATCH[2]}"
+  elif [[ "$url" =~ ^ssh://([^@]+)@([^:/]+)(:([0-9]+))?/(.+)$ ]]; then
+    printf '%s %s %s %s\n' "${BASH_REMATCH[1]}" "${BASH_REMATCH[2]}" "${BASH_REMATCH[4]:-22}" "${BASH_REMATCH[5]}"
   fi
 }
 
-# Look up a field (url, branch, keyPath) for profile `name` inside repos.json.
-get_profile_field() {
-  local name="$1"
-  local field="$2"
-  jq -er --arg n "$name" --arg f "$field" '.[] | select(.name == $n) | .[$f] // empty' "${REPOS_FILE}"
+# URL git uses to clone the repo (SSH urls go through the per-repo host alias).
+git_url() {
+  local name="$1" url="$2" parts
+  parts="$(ssh_parts "$url")"
+  if [[ -n "$parts" ]]; then
+    read -r user _ _ path <<< "$parts"
+    printf 'ssh://%s@nixpit-%s/%s\n' "$user" "$name" "$path"
+  else
+    printf '%s\n' "$url"
+  fi
 }
 
-# Create an ed25519 SSH keypair for `name` (0600 private, 0644 public); rotates only if force=1.
+# Flake input URL for the repo, pinned to its branch.
+flake_url() {
+  local name="$1" url="$2" branch="$3"
+  printf 'git+%s?ref=%s\n' "$(git_url "$name" "$url")" "$branch"
+}
+
 generate_key() {
-  local name="$1"
-  local force="${2:-0}"
-  local key_path="${KEYS_DIR}/${name}.ed25519"
-  if [[ -e "$key_path" && "$force" != "1" ]]; then
-    chmod 0600 "$key_path"
-    return 0
-  fi
-  rm -f "${key_path}" "${key_path}.pub"
-  ssh-keygen -t ed25519 -f "$key_path" -N "" -C "nixpit:${name}" >/dev/null
-  chmod 0600 "$key_path"
-  chmod 0644 "${key_path}.pub"
+  local name="$1" key="${KEYS_DIR}/$1.ed25519"
+  rm -f "$key" "$key.pub"
+  ssh-keygen -q -t ed25519 -f "$key" -N "" -C "nixpit:${name}"
+  chmod 0600 "$key"
+  chmod 0644 "$key.pub"
 }
 
-# `list` — Return JSON array of all profiles enriched with public key, clone state, HEAD, and dirty flag.
+# Regenerate the SSH alias config and the wrapper flake from the registry and host.json.
+render() {
+  ensure_dirs
+  [[ -f "$HOST_FILE" ]] || die "missing $HOST_FILE (run the installer first)"
+  local source origins ssh_conf inputs="" args="" row name url branch parts
+  source="$(jq -er '.source' "$HOST_FILE")" || die "host.json: missing source"
+  [[ "$source" =~ ^(github:[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+(/[A-Za-z0-9_./-]+)?|path:/[A-Za-z0-9_./-]+|git\+file:///[A-Za-z0-9_./-]+)$ ]] \
+    || die "host.json: unsupported source '$source'"
+  origins="$(jq -er '[.origins[]? | select(test("^https://[A-Za-z0-9.:\\[\\]-]+$"))] | map("\"" + . + "\"") | join(" ")' "$HOST_FILE")"
+
+  ssh_conf="# Generated by nixpit-repo; do not edit."
+  while IFS= read -r row; do
+    name="$(jq -r '.name' <<< "$row")"; url="$(jq -r '.url' <<< "$row")"; branch="$(jq -r '.branch' <<< "$row")"
+    validate_name "$name"; validate_url "$url"; validate_branch "$branch"
+    parts="$(ssh_parts "$url")"
+    if [[ -n "$parts" ]]; then
+      read -r _ host port _ <<< "$parts"
+      ssh_conf+=$'\n'"Host nixpit-${name}"$'\n'"  HostName ${host}"$'\n'"  Port ${port}"
+      ssh_conf+=$'\n'"  IdentityFile ${KEYS_DIR}/${name}.ed25519"$'\n'"  IdentitiesOnly yes"
+      ssh_conf+=$'\n'"  UserKnownHostsFile ${SSH_DIR}/known_hosts"$'\n'"  StrictHostKeyChecking accept-new"
+    fi
+    inputs+="    repo-${name} = { url = \"$(flake_url "$name" "$url" "$branch")\"; flake = false; };"$'\n'
+    args+="          \"${name}\" = inputs.repo-${name};"$'\n'
+  done < <(jq -c '.[]' "$REPOS_FILE")
+  atomic_write "${SSH_DIR}/config" 0600 "$ssh_conf"
+
+  install -d -m 0755 "$FLAKE_DIR"
+  atomic_write "${FLAKE_DIR}/flake.nix" 0644 "# Generated by nixpit-repo from ${REPOS_FILE}; do not edit.
+{
+  inputs = {
+    nixpit.url = \"${source}\";
+    nixpkgs.follows = \"nixpit/nixpkgs\";
+${inputs}  };
+  outputs = inputs@{ nixpkgs, nixpit, ... }: {
+    nixosConfigurations.nixpit = nixpkgs.lib.nixosSystem {
+      system = \"x86_64-linux\";
+      modules = [
+        ${HOST_CONFIG}
+        nixpit.nixosModules.default
+        (nixpit.lib.repoModule {
+${args}        })
+        { services.cockpit.allowed-origins = [ ${origins} ]; }
+      ];
+    };
+  };
+}"
+}
+
+record_status() {
+  local target="$1" result="$2" message="$3"
+  atomic_write "$STATUS_FILE" 0600 "$(jq -n --arg t "$target" --arg r "$result" --arg m "$message" \
+    --arg at "$(date -u +%Y-%m-%dT%H:%M:%SZ)" '{target: $t, result: $r, message: $m, at: $at}')"
+}
+
+commit_state() {
+  local msg="$1"
+  git -C "$FLAKE_DIR" rev-parse --git-dir >/dev/null 2>&1 || git -C "$FLAKE_DIR" init -q
+  git -C "$FLAKE_DIR" add flake.nix flake.lock host.json
+  git -C "$FLAKE_DIR" -c user.name=NixPit -c user.email=nixpit@localhost \
+    commit -q -m "$msg" || true
+}
+
+# Lock the given inputs (all inputs if none), rebuild and switch; restore on any failure.
+transaction() {
+  local label="$1"; shift
+  local lock="${FLAKE_DIR}/flake.lock" backup="" had_lock=0
+  render
+  if [[ -f "$lock" ]]; then
+    had_lock=1
+    backup="$(mktemp "${lock}.prev.XXXXXX")"
+    cp -p "$lock" "$backup"
+  fi
+  restore() {
+    if (( had_lock )); then mv -f "$backup" "$lock"; else rm -f "$lock"; fi
+  }
+
+  echo "==> Locking inputs for ${label}"
+  # With no inputs named, only lock what changed in flake.nix (e.g. a removed repo);
+  # a bare `nix flake update` would also move the platform inputs.
+  local lock_cmd=(flake lock)
+  (( $# > 0 )) && lock_cmd=(flake update "$@")
+  if ! "${NIX[@]}" "${lock_cmd[@]}" --flake "path:${FLAKE_DIR}"; then
+    restore; record_status "$label" failed "fetching or locking inputs failed"; die "update of ${label} failed while locking inputs"
+  fi
+  echo "==> Building"
+  if ! "$REBUILD" build --impure --flake "path:${FLAKE_DIR}#nixpit"; then
+    restore; record_status "$label" failed "build failed; previous revisions kept"; die "build failed for ${label}; previous flake.lock restored"
+  fi
+  echo "==> Switching"
+  if ! "$REBUILD" switch --impure --flake "path:${FLAKE_DIR}#nixpit"; then
+    restore
+    echo "==> Switch failed; rolling back to the previous generation" >&2
+    "$REBUILD" switch --rollback || true
+    record_status "$label" failed "switch failed; rolled back to previous generation"
+    die "switch failed for ${label}; rolled back"
+  fi
+  [[ -n "$backup" ]] && rm -f "$backup"
+  commit_state "update ${label}"
+  record_status "$label" ok "deployed"
+  echo "==> ${label} deployed"
+}
+
+# `list` — JSON array of repos with their locked revision and public deploy key.
 cmd_list() {
   ensure_dirs
-  jq -c '.[]' "${REPOS_FILE}" | while IFS= read -r row; do
-    local name url branch key_path pubkey="" cloned=false commit="" dirty=false
+  local lock='{}' row name pub
+  [[ -f "${FLAKE_DIR}/flake.lock" ]] && lock="$(cat "${FLAKE_DIR}/flake.lock")"
+  jq -c '.[]' "$REPOS_FILE" | while IFS= read -r row; do
     name="$(jq -r '.name' <<< "$row")"
-    url="$(jq -r '.url' <<< "$row")"
-    branch="$(jq -r '.branch // "main"' <<< "$row")"
-    key_path="$(jq -r '.keyPath // ""' <<< "$row")"
-    if [[ -n "$key_path" && -r "${key_path}.pub" ]]; then
-      pubkey="$(tr -d '\n' < "${key_path}.pub")"
-    fi
-    local dir="${REPOS_DIR}/${name}"
-    if [[ -d "${dir}/.git" ]]; then
-      cloned=true
-      commit="$(git -C "$dir" rev-parse --short HEAD 2>/dev/null || true)"
-      if [[ -n "$(git -C "$dir" status --porcelain 2>/dev/null || true)" ]]; then
-        dirty=true
-      fi
-    fi
-    jq -nc \
-      --arg name "$name" \
-      --arg url "$url" \
-      --arg branch "$branch" \
-      --arg keyPath "$key_path" \
-      --arg pubkey "$pubkey" \
-      --argjson cloned "$cloned" \
-      --arg commit "$commit" \
-      --argjson dirty "$dirty" \
-      '{ name: $name, url: $url, branch: $branch, keyPath: $keyPath, pubkey: $pubkey, cloned: $cloned, commit: $commit, dirty: $dirty }'
-  done | jq -s '.'
+    pub=""
+    [[ -r "${KEYS_DIR}/${name}.ed25519.pub" ]] && pub="$(tr -d '\n' < "${KEYS_DIR}/${name}.ed25519.pub")"
+    jq -c --argjson lock "$lock" --arg p "$pub" \
+      '(($lock.nodes // {})["repo-" + .name].locked // {}) as $l
+       | {name, url, branch, pubkey: $p, rev: ($l.rev // null), lastModified: ($l.lastModified // null)}' <<< "$row"
+  done | jq -sc '.'
 }
 
-# `add <name> <url> [branch]` — Register a new repo profile, generate its SSH keypair, and print JSON.
+# `status` — last update result, system input revisions and the repo list.
+cmd_status() {
+  local last='null' system='{}'
+  [[ -f "$STATUS_FILE" ]] && last="$(cat "$STATUS_FILE")"
+  [[ -f "${FLAKE_DIR}/flake.lock" ]] && system="$(jq -c '{nixpit: (.nodes.nixpit.locked // null), nixpkgs: (.nodes[.nodes.nixpit.inputs.nixpkgs // "nixpkgs"].locked // null)}' "${FLAKE_DIR}/flake.lock")"
+  jq -n --argjson last "$last" --argjson system "$system" --argjson repos "$(cmd_list)" \
+    '{last: $last, system: $system, repos: $repos}'
+}
+
+# `add <name> <url> [branch]` — register a repo and create its deploy key (no deploy yet).
+add_locked() {
+  local name="$1" url="$2" branch="$3"
+  ensure_dirs
+  repo_exists "$name" && die "repo '$name' already exists"
+  [[ -e "${KEYS_DIR}/${name}.ed25519" ]] || generate_key "$name"
+  atomic_write "$REPOS_FILE" 0600 "$(jq --arg n "$name" --arg u "$url" --arg b "$branch" \
+    '. + [{name: $n, url: $u, branch: $b}]' "$REPOS_FILE")"
+  render
+  jq -nc --arg n "$name" --arg u "$url" --arg b "$branch" --arg p "$(tr -d '\n' < "${KEYS_DIR}/${name}.ed25519.pub")" \
+    '{name: $n, url: $u, branch: $b, pubkey: $p}'
+}
+
 cmd_add() {
   local name="${1:-}" url="${2:-}" branch="${3:-main}"
   [[ -n "$name" && -n "$url" ]] || die "usage: nixpit-repo add <name> <url> [branch]"
-  validate_name "$name"
-  validate_url "$url"
-  validate_branch "$branch"
+  validate_name "$name"; validate_url "$url"; validate_branch "$branch"
+  with_lock add_locked "$name" "$url" "$branch"
+}
+
+# `remove <name> [--purge]` — unregister a repo; its workloads go away on the next update.
+remove_locked() {
+  local name="$1" flag="$2"
   ensure_dirs
-
-  if jq -e --arg n "$name" 'any(.[]; .name == $n)' "${REPOS_FILE}" >/dev/null; then
-    die "profile '$name' already exists"
-  fi
-
-  generate_key "$name" 0
-  local key_path="${KEYS_DIR}/${name}.ed25519"
-  local updated
-  updated="$(jq --arg n "$name" --arg u "$url" --arg b "$branch" --arg k "$key_path" \
-    '. + [{ name: $n, url: $u, branch: $b, keyPath: $k }]' "${REPOS_FILE}")"
-  atomic_write "${REPOS_FILE}" 0644 "$updated"
-
-  local pubkey
-  pubkey="$(tr -d '\n' < "${key_path}.pub")"
-  jq -nc --arg n "$name" --arg u "$url" --arg b "$branch" --arg k "$key_path" --arg p "$pubkey" \
-    '{ name: $n, url: $u, branch: $b, keyPath: $k, pubkey: $p }'
+  repo_exists "$name" || die "unknown repo '$name'"
+  atomic_write "$REPOS_FILE" 0600 "$(jq --arg n "$name" 'map(select(.name != $n))' "$REPOS_FILE")"
+  [[ "$flag" == "--purge" ]] && rm -f "${KEYS_DIR}/${name}.ed25519" "${KEYS_DIR}/${name}.ed25519.pub"
+  render
+  echo "Removed ${name}; run 'nixpit-repo update-all' to stop its workloads"
 }
 
-# `keygen <name> [--force]` — Generate or rotate (--force) a profile's SSH key and print its pubkey.
-cmd_keygen() {
-  local name="${1:-}" flag="${2:-}"
-  [[ -n "$name" ]] || die "usage: nixpit-repo keygen <name> [--force]"
-  validate_name "$name"
-  ensure_dirs
-
-  local force=0
-  if [[ "$flag" == "--force" ]]; then
-    force=1
-  elif [[ -n "$flag" ]]; then
-    die "unknown flag '$flag'"
-  fi
-
-  local key_path="${KEYS_DIR}/${name}.ed25519"
-  if [[ -e "$key_path" && "$force" != "1" ]]; then
-    die "key already exists for '$name' (pass --force to rotate)"
-  fi
-  generate_key "$name" "$force"
-  cat "${key_path}.pub"
-}
-
-# `pubkey <name>` — Print the SSH public key for `name` so the user can add it as a deploy key.
-cmd_pubkey() {
-  local name="${1:-}"
-  [[ -n "$name" ]] || die "usage: nixpit-repo pubkey <name>"
-  validate_name "$name"
-  local pub="${KEYS_DIR}/${name}.ed25519.pub"
-  [[ -r "$pub" ]] || die "no public key found for '$name'"
-  cat "$pub"
-}
-
-# Clone (if missing) or fast-forward pull a single profile's pinned branch using its SSH key.
-# Fails closed if the local checkout has uncommitted changes or invalid `.nix` syntax.
-sync_one() {
-  local name="$1"
-  validate_name "$name"
-  local url branch key_path
-  url="$(get_profile_field "$name" url)" || die "unknown profile '$name'"
-  branch="$(get_profile_field "$name" branch || echo main)"
-  [[ -n "$branch" ]] || branch="main"
-  key_path="$(get_profile_field "$name" keyPath || true)"
-  if [[ -z "$key_path" ]]; then
-    generate_key "$name" 0
-    key_path="${KEYS_DIR}/${name}.ed25519"
-  fi
-
-  local dir="${REPOS_DIR}/${name}"
-  local ssh_cmd
-  ssh_cmd="$(ssh_cmd_for "$key_path")"
-
-  if [[ ! -d "${dir}/.git" ]]; then
-    GIT_SSH_COMMAND="$ssh_cmd" git clone --branch "$branch" --single-branch -- "$url" "$dir"
-  else
-    if [[ -n "$(git -C "$dir" status --porcelain)" ]]; then
-      die "refusing to sync dirty worktree in '$dir'"
-    fi
-    GIT_SSH_COMMAND="$ssh_cmd" git -C "$dir" fetch origin "$branch"
-    git -C "$dir" checkout "$branch"
-    GIT_SSH_COMMAND="$ssh_cmd" git -C "$dir" pull --ff-only origin "$branch"
-  fi
-
-  validate_repo_nix "$dir"
-  echo "Synced ${name} (${branch}) at $(git -C "$dir" rev-parse --short HEAD)"
-}
-
-# `sync <name|--all>` — Sync one profile or every registered profile.
-cmd_sync() {
-  local target="${1:-}"
-  [[ -n "$target" ]] || die "usage: nixpit-repo sync <name|--all>"
-  ensure_dirs
-  if [[ "$target" == "--all" ]]; then
-    local names
-    names="$(jq -r '.[].name' "${REPOS_FILE}")"
-    for n in $names; do
-      sync_one "$n"
-    done
-  else
-    sync_one "$target"
-  fi
-}
-
-# `inspect <name>` — Parse all `.nix` workload files, Compose/Dockerfile files, `.sops.yaml`,
-# and `secrets/*.sops.env` in `name`, emitting a single JSON summary for Cockpit UI.
-cmd_inspect() {
-  local name="${1:-}"
-  [[ -n "$name" ]] || die "usage: nixpit-repo inspect <name>"
-  validate_name "$name"
-  local dir="${REPOS_DIR}/${name}"
-  [[ -d "$dir" ]] || die "profile '$name' is not cloned"
-
-  local compose_file="" has_df=false has_sops=false
-  if [[ -f "${dir}/compose.yaml" ]]; then
-    compose_file="compose.yaml"
-  elif [[ -f "${dir}/docker-compose.yml" ]]; then
-    compose_file="docker-compose.yml"
-  fi
-  [[ -f "${dir}/Dockerfile" ]] && has_df=true
-  [[ -f "${dir}/.sops.yaml" ]] && has_sops=true
-
-  local secrets_json="[]"
-  if [[ -d "${dir}/secrets" ]]; then
-    secrets_json="$(find "${dir}/secrets" -maxdepth 1 -type f -name '*.sops.env' -printf '%f\n' | sed 's/\.sops\.env$//' | sort | jq -R . | jq -s .)"
-  fi
-
-  local -a rel_nix=()
-  local f
-  for f in workloads.nix default.nix; do
-    [[ -f "${dir}/${f}" ]] && rel_nix+=("$f")
-  done
-  if [[ -d "${dir}/nix" ]]; then
-    while IFS= read -r -d '' f; do
-      rel_nix+=("nix/$(basename "$f")")
-    done < <(find "${dir}/nix" -maxdepth 1 -type f -name '*.nix' -print0 | sort -z)
-  fi
-
-  local nix_files_json containers_json="{}" vms_json="{}" custom_json="[]"
-  nix_files_json="$(printf '%s\n' "${rel_nix[@]:-}" | sed '/^$/d' | jq -R . | jq -s .)"
-
-  for rel in "${rel_nix[@]:-}"; do
-    [[ -n "$rel" ]] || continue
-    local abs="${dir}/${rel}" eval_out=""
-    local expr
-    expr="let
-      m = import ${abs};
-      stubLib = { mkIf = c: v: if c then v else {}; mkDefault = x: x; mkForce = x: x; };
-      res = if builtins.isFunction m then m { config = {}; pkgs = {}; lib = stubLib; nixvirt = {}; nixpitStateDir = \"/var/lib/nixpit\"; } else m;
-      w = (res.services or {}).nixpit.workloads or {};
-    in {
-      containers = w.containers or {};
-      vms = w.vms or {};
-    }"
-    if eval_out="$(run_nix_instantiate --eval --strict --json --expr "$expr" 2>/dev/null)"; then
-      local c_chunk v_chunk
-      c_chunk="$(jq --arg f "$rel" '.containers | with_entries(.value += { _file: $f })' <<< "$eval_out")"
-      v_chunk="$(jq --arg f "$rel" '.vms | with_entries(.value += { _file: $f })' <<< "$eval_out")"
-      containers_json="$(jq -s '.[0] * .[1]' <<< "${containers_json}"$'\n'"${c_chunk}")"
-      vms_json="$(jq -s '.[0] * .[1]' <<< "${vms_json}"$'\n'"${v_chunk}")"
-      if [[ "$(jq '(.containers | length) + (.vms | length)' <<< "$eval_out")" -eq 0 ]]; then
-        custom_json="$(jq --arg f "$rel" '. + [$f]' <<< "$custom_json")"
-      fi
-    else
-      custom_json="$(jq --arg f "$rel" '. + [$f]' <<< "$custom_json")"
-    fi
-  done
-
-  jq -nc \
-    --arg name "$name" \
-    --argjson nixFiles "$nix_files_json" \
-    --argjson customNixModules "$custom_json" \
-    --arg composeFile "$compose_file" \
-    --argjson hasDockerfile "$has_df" \
-    --argjson hasSopsYaml "$has_sops" \
-    --argjson secrets "$secrets_json" \
-    --argjson containers "$containers_json" \
-    --argjson vms "$vms_json" \
-    '{ name: $name, nixFiles: $nixFiles, customNixModules: $customNixModules, composeFile: $composeFile, hasDockerfile: $hasDockerfile, hasSopsYaml: $hasSopsYaml, secrets: $secrets, containers: $containers, vms: $vms }'
-}
-
-# `diff <name>` — Display working-tree status plus unstaged and staged diffs for `name`.
-cmd_diff() {
-  local name="${1:-}"
-  [[ -n "$name" ]] || die "usage: nixpit-repo diff <name>"
-  validate_name "$name"
-  local dir="${REPOS_DIR}/${name}"
-  [[ -d "${dir}/.git" ]] || die "profile '$name' is not cloned"
-  git -C "$dir" status --short
-  git -C "$dir" diff
-  git -C "$dir" diff --cached
-}
-
-# `push <name> [message]` — Stage allowlisted Nix/Compose/Dockerfile/SOPS files (never
-# plaintext .env or symlinks), verify SOPS ciphertext, commit, and push with profile SSH key.
-cmd_push() {
-  local name="${1:-}" msg="${2:-Update NixPit configs}"
-  [[ -n "$name" ]] || die "usage: nixpit-repo push <name> [message]"
-  validate_name "$name"
-  ensure_dirs
-  local branch key_path dir ssh_cmd
-  branch="$(get_profile_field "$name" branch || echo main)"
-  [[ -n "$branch" ]] || branch="main"
-  key_path="$(get_profile_field "$name" keyPath || true)"
-  [[ -n "$key_path" ]] || key_path="${KEYS_DIR}/${name}.ed25519"
-  dir="${REPOS_DIR}/${name}"
-  [[ -d "${dir}/.git" ]] || die "profile '$name' is not cloned"
-  ssh_cmd="$(ssh_cmd_for "$key_path")"
-
-  validate_repo_nix "$dir"
-
-  (
-    cd "$dir"
-    # Fail closed if any plaintext .env file (not *.sops.env) exists in tracked or untracked paths.
-    while IFS= read -r status_line; do
-      [[ -n "$status_line" ]] || continue
-      local path="${status_line:3}"
-      path="${path##* -> }"
-      local base
-      base="$(basename "$path")"
-      if [[ "$base" == ".env" || ( "$base" == *.env && "$base" != *.sops.env ) ]]; then
-        die "refusing plaintext env file '$path' (use nixpit-secrets repo-set)"
-      fi
-    done < <(git status --porcelain --untracked-files=all)
-
-    if [[ -n "$(git status --porcelain)" ]]; then
-      if ! git diff --cached --quiet; then
-        die "refusing to commit pre-staged index; unstage first"
-      fi
-
-      local -a candidates=(workloads.nix default.nix compose.yaml docker-compose.yml Dockerfile .sops.yaml .gitignore)
-      local item
-      if [[ -d nix ]]; then
-        while IFS= read -r -d '' item; do
-          candidates+=("$item")
-        done < <(find nix -maxdepth 1 -name '*.nix' -print0)
-      fi
-      while IFS= read -r item; do
-        [[ -n "$item" ]] && candidates+=("$item")
-      done < <(git ls-files 'nix/*.nix')
-
-      if [[ -d secrets ]]; then
-        while IFS= read -r -d '' item; do
-          candidates+=("$item")
-        done < <(find secrets -maxdepth 1 \( -name '*.sops.env' -o -name '*.sops.yaml' -o -name '*.sops.yml' \) -print0)
-      fi
-      while IFS= read -r item; do
-        [[ "$item" =~ ^secrets/.*\.sops\.(env|ya?ml)$ ]] && candidates+=("$item")
-      done < <(git ls-files 'secrets/*')
-
-      declare -A seen=()
-      for f in "${candidates[@]}"; do
-        [[ -z "${seen[$f]:-}" ]] || continue
-        seen["$f"]=1
-        if [[ -L "$f" ]]; then
-          die "refusing symlink: $f"
-        fi
-        if [[ "$f" =~ ^secrets/.*\.sops\.env$ && -f "$f" ]]; then
-          if ! grep -q 'ENC\[AES256_GCM,' "$f" || ! grep -q 'sops_version=' "$f"; then
-            die "refusing unencrypted SOPS file '$f'"
-          fi
-        fi
-        if [[ -f "$f" ]] || git ls-files --error-unmatch -- "$f" >/dev/null 2>&1; then
-          git add -- "$f"
-        fi
-      done
-      git diff --cached --quiet || git commit -m "$msg"
-    fi
-    GIT_SSH_COMMAND="$ssh_cmd" git push origin "$branch"
-  )
-}
-
-# `remove <name> [--purge]` — Remove profile from repos.json; delete checkout & keys only with --purge.
 cmd_remove() {
   local name="${1:-}" flag="${2:-}"
   [[ -n "$name" ]] || die "usage: nixpit-repo remove <name> [--purge]"
   validate_name "$name"
+  [[ -z "$flag" || "$flag" == "--purge" ]] || die "unknown flag '$flag'"
+  with_lock remove_locked "$name" "$flag"
+}
+
+# `keygen <name>` — rotate a repo's deploy key and print the new public key.
+cmd_keygen() {
+  local name="${1:-}"
+  [[ -n "$name" ]] || die "usage: nixpit-repo keygen <name>"
+  validate_name "$name"
   ensure_dirs
-  local updated
-  updated="$(jq --arg n "$name" '[ .[] | select(.name != $n) ]' "${REPOS_FILE}")"
-  atomic_write "${REPOS_FILE}" 0644 "$updated"
-  if [[ "$flag" == "--purge" ]]; then
-    rm -rf "${REPOS_DIR:?}/${name}"
-    rm -f "${KEYS_DIR}/${name}.ed25519" "${KEYS_DIR}/${name}.ed25519.pub"
+  repo_exists "$name" || die "unknown repo '$name'"
+  with_lock generate_key "$name"
+  cat "${KEYS_DIR}/${name}.ed25519.pub"
+}
+
+cmd_pubkey() {
+  local name="${1:-}"
+  [[ -n "$name" ]] || die "usage: nixpit-repo pubkey <name>"
+  validate_name "$name"
+  [[ -r "${KEYS_DIR}/${name}.ed25519.pub" ]] || die "no deploy key for '$name'"
+  cat "${KEYS_DIR}/${name}.ed25519.pub"
+}
+
+# `update <name>...` — fetch the newest commit of each named repo's branch and deploy.
+cmd_update() {
+  (( $# > 0 )) || die "usage: nixpit-repo update <name>..."
+  ensure_dirs
+  local inputs=() n
+  for n in "$@"; do
+    validate_name "$n"
+    repo_exists "$n" || die "unknown repo '$n'"
+    inputs+=("repo-$n")
+  done
+  with_lock transaction "$*" "${inputs[@]}"
+}
+
+# `update-all` — update every repo input (not the NixPit platform or nixpkgs) and deploy.
+cmd_update_all() {
+  ensure_dirs
+  local inputs=()
+  mapfile -t inputs < <(jq -r '.[].name | "repo-" + .' "$REPOS_FILE")
+  with_lock transaction "all repos" "${inputs[@]}"
+}
+
+# `update-system` — update the NixPit platform input (and with it nixpkgs) and deploy.
+cmd_update_system() {
+  ensure_dirs
+  with_lock transaction "system" nixpit
+}
+
+# `rollback` — switch to the previous OS generation and restore the flake.lock committed
+# before the last update, so the panel shows the revisions that are running again.
+# Volume and VM disk data are not touched.
+rollback_locked() {
+  "$REBUILD" switch --rollback || { record_status rollback failed "rollback failed"; die "rollback failed"; }
+  if git -C "$FLAKE_DIR" rev-parse -q --verify HEAD~1 >/dev/null 2>&1; then
+    git -C "$FLAKE_DIR" checkout -q HEAD~1 -- flake.lock
+    commit_state "rollback"
   fi
-  echo "Removed profile ${name}"
+  record_status rollback ok "switched to previous generation"
+  echo "==> Rolled back"
+}
+
+cmd_rollback() {
+  ensure_dirs
+  with_lock rollback_locked
+}
+
+# `render` — regenerate flake.nix and SSH config without deploying.
+cmd_render() {
+  with_lock render
+  echo "Rendered ${FLAKE_DIR}/flake.nix"
+}
+
+# `git-url <name>` — clone URL for a repo (used by nixpit-secrets).
+cmd_git_url() {
+  local name="${1:-}"
+  validate_name "$name"
+  repo_exists "$name" || die "unknown repo '$name'"
+  git_url "$name" "$(repo_field "$name" url)"
 }
 
 sub="${1:-}"
 shift || true
 case "$sub" in
   list) cmd_list "$@" ;;
+  status) cmd_status "$@" ;;
   add) cmd_add "$@" ;;
+  remove) cmd_remove "$@" ;;
   keygen) cmd_keygen "$@" ;;
   pubkey) cmd_pubkey "$@" ;;
-  sync) cmd_sync "$@" ;;
-  inspect) cmd_inspect "$@" ;;
-  diff) cmd_diff "$@" ;;
-  push) cmd_push "$@" ;;
-  remove) cmd_remove "$@" ;;
-  *) die "unknown command '$sub' (expected: list, add, keygen, pubkey, sync, inspect, diff, push, remove)" ;;
+  update) cmd_update "$@" ;;
+  update-all) cmd_update_all "$@" ;;
+  update-system) cmd_update_system "$@" ;;
+  rollback) cmd_rollback "$@" ;;
+  render) cmd_render "$@" ;;
+  git-url) cmd_git_url "$@" ;;
+  *) die "unknown command '$sub' (expected: list, status, add, remove, keygen, pubkey, update, update-all, update-system, rollback, render, git-url)" ;;
 esac

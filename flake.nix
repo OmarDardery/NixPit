@@ -1,12 +1,12 @@
-# flake.nix — Top-level Nix flake for NixPit
+# flake.nix — NixPit: a Cockpit-managed NixOS home-server/hypervisor template.
 #
-# What: Declares pinned dependencies (nixpkgs, NixVirt, sops-nix) and exports the
-#       NixOS appliance module, installer, nixpit_virtmon.ko package, checks, and
-#       a disposable QEMU VM integration test (`packages.x86_64-linux.vm-test`).
-# Why:  Keeps kernel headers, packages, and tests reproducible via flake.lock.
+# What: Pins nixpkgs, NixVirt and sops-nix and exports the host module, `lib.repoModule`
+#       (used by the generated /etc/nixpit wrapper flake), the installer, the
+#       nixpit_kvmstat.ko kernel module, checks, and a disposable NixOS VM test.
+# Why:  Keeps kernel headers, packages and tests reproducible via flake.lock.
 
 {
-  description = "NixPit — declarative GitOps hypervisor appliance";
+  description = "NixPit — Cockpit-managed NixOS home server and hypervisor";
   inputs = {
     nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
     nixvirt = {
@@ -36,29 +36,30 @@
       ];
     };
 
-    virtmon = ciSystem.config.boot.kernelPackages.callPackage ./kernel/nixpit-virtmon { };
+    kvmstat = ciSystem.config.boot.kernelPackages.callPackage ./kernel/nixpit-kvmstat { };
+    repoModule = import ./modules/repo-module.nix { inherit (nixpkgs) lib; };
 
-    # Build a synthetic NixPit state directory containing pure Nix workload modules (`nix/*.nix`),
-    # `compose.yaml`, and SOPS-encrypted dotenv secrets to test guest-loader.nix offline.
-    fixtureState = pkgs.runCommand "nixpit-fixture-state" {
+    # Encrypt `KEY=VALUE` text with a fresh Age key: $out/keys.txt and $out/<name>.sops.env.
+    sopsFixture = name: text: pkgs.runCommand "nixpit-sops-${name}" {
       nativeBuildInputs = [ pkgs.age pkgs.sops ];
     } ''
-      mkdir -p "$out/repos/test-repo/nix" "$out/repos/test-repo/secrets" "$out/secrets" "$out/sops/age"
-      age-keygen -o "$out/sops/age/keys.txt" 2>/dev/null
-      pub=$(age-keygen -y "$out/sops/age/keys.txt")
+      mkdir -p "$out"
+      age-keygen -o "$out/keys.txt" 2>/dev/null
+      printf '%s\n' ${pkgs.lib.escapeShellArg text} > plain.env
+      SOPS_AGE_KEY_FILE="$out/keys.txt" sops --encrypt --age "$(age-keygen -y "$out/keys.txt")" \
+        --input-type dotenv --output-type dotenv plain.env > "$out/${name}.sops.env"
+    '';
+    webSecret = sopsFixture "web" "WEB_TOKEN=fixture-sops-token";
+    composeSecret = sopsFixture "compose" "COMPOSE_API_KEY=compose-sops-key";
+    dfSecret = sopsFixture "dockerfile" "DF_SECRET=df-ok";
+    vmSecret = sopsFixture "app" "VM_SOPS_OK=yes";
 
-      printf 'WEB_TOKEN=fixture-sops-token\n' > web.env
-      SOPS_AGE_KEY_FILE="$out/sops/age/keys.txt" sops --encrypt --age "$pub" \
-        --input-type dotenv --output-type dotenv web.env > "$out/repos/test-repo/secrets/web.sops.env"
-
-      printf 'COMPOSE_API_KEY=compose-sops-key\n' > compose.env
-      SOPS_AGE_KEY_FILE="$out/sops/age/keys.txt" sops --encrypt --age "$pub" \
-        --input-type dotenv --output-type dotenv compose.env > "$out/repos/test-repo/secrets/compose.sops.env"
-
-      cat > "$out/repos.json" <<'JSON'
-      [{ "name": "test-repo", "url": "https://github.com/example/test-repo.git", "branch": "main" }]
-JSON
-      cat > "$out/repos/test-repo/nix/web.nix" <<'NIX'
+    # Fixture workload repo: Nix modules, compose.yaml and SOPS secrets, as a store path
+    # exactly like a locked `flake = false` input.
+    fixtureRepo = pkgs.runCommand "nixpit-fixture-repo" {} ''
+      mkdir -p "$out/nix" "$out/secrets"
+      cp ${webSecret}/web.sops.env ${composeSecret}/compose.sops.env "$out/secrets/"
+      cat > "$out/nix/web.nix" <<'NIX'
       { ... }: {
         services.nixpit.workloads.containers.web = {
           image = "docker.io/library/nginx:alpine";
@@ -70,7 +71,7 @@ JSON
         };
       }
 NIX
-      cat > "$out/repos/test-repo/nix/local-only.nix" <<'NIX'
+      cat > "$out/nix/local-only.nix" <<'NIX'
       { ... }: {
         services.nixpit.workloads.containers.local-only = {
           image = "docker.io/library/redis:alpine";
@@ -78,7 +79,7 @@ NIX
         };
       }
 NIX
-      cat > "$out/repos/test-repo/nix/vm-default.nix" <<'NIX'
+      cat > "$out/nix/vm-default.nix" <<'NIX'
       { ... }: {
         services.nixpit.workloads.vms.vm-default = {
           uuid = "cc7439ed-36af-4696-a6f2-1f0c4474d87e";
@@ -91,7 +92,7 @@ NIX
         };
       }
 NIX
-      cat > "$out/repos/test-repo/nix/vm-bridge.nix" <<'NIX'
+      cat > "$out/nix/vm-bridge.nix" <<'NIX'
       { ... }: {
         services.nixpit.workloads.vms.vm-bridge = {
           uuid = "dd7439ed-36af-4696-a6f2-1f0c4474d87f";
@@ -103,7 +104,7 @@ NIX
         };
       }
 NIX
-      cat > "$out/repos/test-repo/compose.yaml" <<'YAML'
+      cat > "$out/compose.yaml" <<'YAML'
       services:
         demo:
           image: docker.io/library/alpine:3.20
@@ -111,30 +112,27 @@ NIX
 YAML
     '';
 
-    # Synthetic state containing a standalone Dockerfile + SOPS secret (no compose.yaml).
-    dockerfileFixtureState = pkgs.runCommand "nixpit-dockerfile-fixture" {
-      nativeBuildInputs = [ pkgs.age pkgs.sops ];
-    } ''
-      mkdir -p "$out/repos/df-repo/secrets" "$out/sops/age"
-      age-keygen -o "$out/sops/age/keys.txt" 2>/dev/null
-      pub=$(age-keygen -y "$out/sops/age/keys.txt")
-      printf 'DF_SECRET=df-ok\n' > df.env
-      SOPS_AGE_KEY_FILE="$out/sops/age/keys.txt" sops --encrypt --age "$pub" \
-        --input-type dotenv --output-type dotenv df.env > "$out/repos/df-repo/secrets/dockerfile.sops.env"
-      printf '[{ "name": "df-repo", "url": "https://github.com/example/df-repo.git", "branch": "main" }]\n' > "$out/repos.json"
-      printf 'FROM alpine:3.20\nCMD ["sleep", "10"]\n' > "$out/repos/df-repo/Dockerfile"
+    # Standalone Dockerfile + SOPS secret (no compose.yaml).
+    dockerfileRepo = pkgs.runCommand "nixpit-dockerfile-repo" {} ''
+      mkdir -p "$out/secrets"
+      cp ${dfSecret}/dockerfile.sops.env "$out/secrets/"
+      printf 'FROM alpine:3.20\nCMD ["sleep", "10"]\n' > "$out/Dockerfile"
     '';
 
-    # Evaluate NixPit against a custom stateDir passed cleanly to mk-guest-loader (no infinite recursion).
-    mkFixtureSystem = stateDir: (nixpkgs.lib.nixosSystem {
+    # Repo for the VM test: only a secret and a trivial module (no image pulls offline).
+    vmRepo = pkgs.runCommand "nixpit-vm-repo" {} ''
+      mkdir -p "$out/secrets"
+      cp ${vmSecret}/app.sops.env "$out/secrets/"
+      printf '{ ... }: { environment.etc."nixpit-vm-repo".text = "loaded"; }\n' > "$out/workloads.nix"
+    '';
+
+    # Evaluate the full NixPit module with the given repos, as the wrapper flake does.
+    mkFixtureSystem = repos: (nixpkgs.lib.nixosSystem {
       inherit system;
       modules = [
-        nixvirt.nixosModules.default
-        sops-nix.nixosModules.sops
-        ./modules/host.nix
-        (import ./modules/mk-guest-loader.nix "${stateDir}")
+        self.nixosModules.default
+        (repoModule repos)
         {
-          _module.args.nixvirt = nixvirt;
           system.stateVersion = "25.11";
           boot.loader.grub.enable = false;
           fileSystems."/" = { device = "/dev/vda"; fsType = "ext4"; };
@@ -142,29 +140,11 @@ YAML
       ];
     }).config;
 
-    fixtureCfg = mkFixtureSystem "${fixtureState}";
-    dockerfileCfg = mkFixtureSystem "${dockerfileFixtureState}";
+    fixtureCfg = mkFixtureSystem { test-repo = fixtureRepo; };
+    dockerfileCfg = mkFixtureSystem { df-repo = dockerfileRepo; };
 
-    # Helper to construct invalid Nix workload fixtures for fail-closed negative tests.
-    mkBadState = name: nixText: pkgs.runCommand "nixpit-bad-${name}" {} ''
-      mkdir -p "$out/repos/bad"
-      printf '[{"name":"bad","url":"https://github.com/example/bad.git"}]\n' > "$out/repos.json"
-      cat > "$out/repos/bad/workloads.nix" <<'NIX'
-      ${nixText}
-NIX
-    '';
-
-    # Ephemeral Age keypair + encrypted secret used inside the QEMU VM integration test.
-    vmSopsFixture = pkgs.runCommand "nixpit-vm-sops-fixture" {
-      nativeBuildInputs = [ pkgs.age pkgs.sops ];
-    } ''
-      mkdir -p "$out"
-      age-keygen -o "$out/keys.txt" 2>/dev/null
-      pub=$(age-keygen -y "$out/keys.txt")
-      printf 'VM_SOPS_OK=yes\n' > secret.env
-      SOPS_AGE_KEY_FILE="$out/keys.txt" sops --encrypt --age "$pub" \
-        --input-type dotenv --output-type dotenv secret.env > "$out/vm-secret.sops.env"
-    '';
+    # Single-file repo for fail-closed negative tests.
+    mkBadRepo = name: nixText: pkgs.writeTextDir "workloads.nix" nixText;
   in {
     apps.${system}.install = {
       type = "app";
@@ -174,112 +154,87 @@ NIX
 
     packages.${system} = {
       default = cli.nixpit-install;
-      inherit virtmon;
+      inherit kvmstat;
 
-      # Disposable NixOS QEMU VM test verifying nixpit_virtmon.ko, Libvirt/NixVirt,
-      # Cockpit plugin packaging, sops-nix, nixpit-secrets repo roundtrip, and nixpit-repo.
+      # Disposable NixOS VM test: nixpit_kvmstat.ko attaches to KVM and accounts a real
+      # guest, Libvirt/NixVirt and Cockpit plugins are present, and a repo secret pinned
+      # through `lib.repoModule` is decrypted into RAM by sops-nix.
       vm-test = pkgs.testers.runNixOSTest {
-        name = "nixpit-virtualization-vm-test";
+        name = "nixpit-vm-test";
         nodes.machine = { lib, ... }: {
-          imports = [ self.nixosModules.default ];
+          imports = [ self.nixosModules.default (repoModule { demo = vmRepo; }) ];
           virtualisation.memorySize = 2048;
           virtualisation.cores = 2;
 
           # Seed the test Age private key before sops-nix's setupSecrets activation runs.
           system.activationScripts.seedVmAgeKey = lib.stringAfter [ ] ''
             install -d -m 0700 /var/lib/nixpit/sops/age
-            cp ${vmSopsFixture}/keys.txt /var/lib/nixpit/sops/age/keys.txt
+            cp ${vmSecret}/keys.txt /var/lib/nixpit/sops/age/keys.txt
             chmod 0600 /var/lib/nixpit/sops/age/keys.txt
           '';
           system.activationScripts.setupSecrets.deps = [ "seedVmAgeKey" ];
-
-          sops.secrets."nixpit/vm-secret" = {
-            sopsFile = "${vmSopsFixture}/vm-secret.sops.env";
-            format = "dotenv";
-            key = "";
-            mode = "0400";
-          };
         };
         testScript = ''
-          import json
+          import json, time
 
           machine.start()
           machine.wait_for_unit("multi-user.target")
           machine.wait_for_unit("libvirtd.service")
           machine.wait_for_unit("cockpit.socket")
           machine.succeed("systemctl show -p Result nixvirt.service | grep -q 'Result=success'")
-          machine.succeed("systemctl show -p Result nixpit-secrets.service | grep -q 'Result=success'")
 
-          # 1. Kernel module + /proc interface + dmesg
-          assert "nixpit_virtmon" in machine.succeed("lsmod")
-          status = json.loads(machine.succeed("cat /proc/nixpit_virtmon/status"))
-          assert status["module"] == "nixpit_virtmon", status
-          assert all(status["probes"][p] is True for p in ("module_notifier", "netdev_notifier", "vfs_open_kprobe", "exec_kprobe")), status
+          # 1. Kernel module loads, exposes /proc and attaches to kvm.ko tracepoints.
+          assert "nixpit_kvmstat" in machine.succeed("lsmod")
+          status = json.loads(machine.succeed("cat /proc/nixpit_kvmstat/status"))
+          assert status["module"] == "nixpit_kvmstat", status
+          if status["kvm_loaded"]:
+            assert all(status["probes"].values()), status
+          machine.fail("printf 'bogus\n' > /proc/nixpit_kvmstat/control")
+          machine.succeed("printf 'reset\n' > /proc/nixpit_kvmstat/control")
 
-          machine.succeed("printf 'probe\n' > /proc/nixpit_virtmon/control")
-          events = [json.loads(l) for l in machine.succeed("cat /proc/nixpit_virtmon/events").splitlines() if l.strip()]
-          assert any(e["category"] == "system" and "probe snapshot" in e["message"] for e in events), events
-          assert "nixpit_virtmon" in machine.succeed("journalctl -k -g nixpit_virtmon --no-pager")
+          # 2. With nested KVM, a real guest is accounted under its QEMU pid.
+          if machine.succeed("test -e /dev/kvm && echo yes || echo no").strip() == "yes":
+            machine.succeed("qemu-system-x86_64 -accel kvm -m 64 -display none -nodefaults -daemonize -pidfile /run/q.pid")
+            time.sleep(3)
+            pid = int(machine.succeed("cat /run/q.pid"))
+            vms = [json.loads(l) for l in machine.succeed("cat /proc/nixpit_kvmstat/vms").splitlines() if l.strip()]
+            mine = [v for v in vms if v["pid"] == pid]
+            assert mine and mine[0]["exits"] > 0 and mine[0]["guest_ns"] > 0, vms
+            machine.succeed(f"kill {pid}")
+            machine.wait_until_succeeds(f"! grep -q '\"pid\":{pid},' /proc/nixpit_kvmstat/vms")
+          else:
+            print("SKIP: /dev/kvm unavailable (no nested virtualization); exit accounting not exercised")
 
-          machine.succeed("printf 'clear\n' > /proc/nixpit_virtmon/control")
-          cleared = [json.loads(l) for l in machine.succeed("cat /proc/nixpit_virtmon/events").splitlines() if l.strip()]
-          assert len(cleared) == 1 and "cleared" in cleared[0]["message"], cleared
+          # 3. The module unloads and reloads cleanly while kvm stays loaded.
+          machine.succeed("rmmod nixpit_kvmstat")
+          machine.succeed("modprobe nixpit_kvmstat")
+          assert json.loads(machine.succeed("cat /proc/nixpit_kvmstat/status"))["module"] == "nixpit_kvmstat"
 
-          # 2. Libvirt default network & pool + Cockpit manifests & shared theme.css
+          # 4. Libvirt default network & pool, Cockpit plugins.
           assert "active" in machine.succeed("virsh net-list --all")
           assert "active" in machine.succeed("virsh pool-list --all")
-          for p in ("homelab-gitops", "nixpit-virtmon"):
+          for p in ("nixpit", "nixpit-vmhealth"):
             machine.succeed(f"test -r /etc/cockpit/share/cockpit/{p}/manifest.json")
             machine.succeed(f"test -r /etc/cockpit/share/cockpit/{p}/theme.css")
 
-          # 3. sops-nix & repo-scoped SOPS encrypt -> push -> pull -> decrypt/edit -> push
-          assert machine.succeed("stat -c '%a' /run/secrets/nixpit/vm-secret").strip() == "400"
-          assert machine.succeed("cat /run/secrets/nixpit/vm-secret").strip() == "VM_SOPS_OK=yes"
-
-          machine.succeed("""
-            set -eu
-            git init --bare /tmp/remote.git
-            git clone /tmp/remote.git /tmp/seed
-            git -C /tmp/seed -c user.name=Test -c user.email=t@t checkout -b main
-            printf '{ ... }: { services.nixpit.workloads.containers.demo = { image = "docker.io/library/nginx:alpine"; ports = [ "8080:80" ]; }; }\n' > /tmp/seed/workloads.nix
-            git -C /tmp/seed add workloads.nix
-            git -C /tmp/seed -c user.name=Test -c user.email=t@t commit -m init
-            git -C /tmp/seed push origin main
-
-            nixpit-repo add lab /tmp/remote.git main
-            test "$(stat -c '%a' /var/lib/nixpit/keys/lab.ed25519)" = "600"
-            nixpit-repo sync lab
-            inspected=$(nixpit-repo inspect lab)
-            echo "$inspected" | jq -e '.containers.demo.image == "docker.io/library/nginx:alpine"'
-
-            printf 'DB_PASS=first-pass\n' | nixpit-secrets repo-set lab demo
-            test -f /var/lib/nixpit/repos/lab/.sops.yaml
-            ! grep -q 'first-pass' /var/lib/nixpit/repos/lab/secrets/demo.sops.env
-            test "$(nixpit-secrets repo-get lab demo)" = "DB_PASS=first-pass"
-            nixpit-repo push lab "add demo secret"
-
-            nixpit-repo add lab2 /tmp/remote.git main
-            nixpit-repo sync lab2
-            test "$(nixpit-secrets repo-get lab2 demo)" = "DB_PASS=first-pass"
-            printf 'DB_PASS=edited-pass\n' | nixpit-secrets repo-set lab2 demo
-            nixpit-repo push lab2 "edit demo secret"
-
-            nixpit-repo sync lab
-            test "$(nixpit-secrets repo-get lab demo)" = "DB_PASS=edited-pass"
-            nixpit-repo remove lab --purge
-            nixpit-repo remove lab2 --purge
-          """)
+          # 5. Repo module imported and its SOPS secret decrypted into RAM only.
+          assert machine.succeed("cat /etc/nixpit-vm-repo").strip() == "loaded"
+          assert machine.succeed("stat -c '%a' /run/secrets/nixpit/demo/app").strip() == "400"
+          assert machine.succeed("cat /run/secrets/nixpit/demo/app").strip() == "VM_SOPS_OK=yes"
         '';
       };
     };
 
-    # Combined NixOS module imported by real hosts and test fixtures.
+    # Used by the generated wrapper flake: `nixpit.lib.repoModule { <name> = <locked input>; }`.
+    lib.repoModule = repoModule;
+
+    # Host module imported by real hosts and test fixtures.
     nixosModules.default = { ... }: {
       imports = [
         nixvirt.nixosModules.default
         sops-nix.nixosModules.sops
         ./modules/host.nix
-        ./modules/guest-loader.nix
+        ./modules/workloads.nix
       ];
       _module.args.nixvirt = nixvirt;
     };
@@ -287,12 +242,11 @@ NIX
     nixosConfigurations.ci = ciSystem;
 
     checks.${system} = {
-      # Verify all platform binaries, Cockpit plugins, and nixpit_virtmon.ko exist in the build.
+      # Verify all platform binaries, Cockpit plugins, and nixpit_kvmstat.ko exist in the build.
       platform-paths = let
         config = ciSystem.config;
       in pkgs.runCommand "nixpit-platform-paths" {} ''
         test -x ${pkgs.podman-compose}/bin/podman-compose
-        test -r ${pkgs.blesh}/share/blesh/ble.sh
         test -x ${pkgs.cockpit}/bin/cockpit-bridge
         test -r ${pkgs.cockpit-machines}/share/cockpit/machines/manifest.json
         test -r ${pkgs.cockpit-podman}/share/cockpit/podman/manifest.json
@@ -304,7 +258,7 @@ NIX
         test -x ${pkgs.age}/bin/age-keygen
         test -x ${cli.nixpit-repo}/bin/nixpit-repo
         test -x ${cli.nixpit-secrets}/bin/nixpit-secrets
-        test -n "$(find ${virtmon}/lib/modules -type f \( -name 'nixpit_virtmon.ko' -o -name 'nixpit_virtmon.ko.xz' -o -name 'nixpit_virtmon.ko.zst' \) | head -n 1)"
+        test -n "$(find ${kvmstat}/lib/modules -type f -name 'nixpit_kvmstat.ko*' | head -n 1)"
         ${pkgs.lib.concatMapStringsSep "\n" (plugin:
           "test -d ${plugin}/share/cockpit") config.services.cockpit.plugins}
         touch $out
@@ -313,15 +267,15 @@ NIX
       # Verify JS syntax of both Cockpit panels with Node.js.
       javascript = pkgs.runCommand "nixpit-js-check" { nativeBuildInputs = [ pkgs.nodejs ]; } ''
         node --check ${./cockpit/app.js}
-        node --check ${./cockpit/virtmon/app.js}
+        node --check ${./cockpit/vmhealth/app.js}
         touch $out
       '';
 
-      # Verify nixpit_virtmon.ko compiles cleanly and exposes GPL license + kernel vermagic.
-      virtmon-ko = pkgs.runCommand "nixpit-virtmon-ko-check" {
+      # Verify nixpit_kvmstat.ko compiles cleanly and exposes GPL license + kernel vermagic.
+      kvmstat-ko = pkgs.runCommand "nixpit-kvmstat-ko-check" {
         nativeBuildInputs = [ pkgs.kmod pkgs.xz pkgs.zstd ];
       } ''
-        ko=$(find ${virtmon}/lib/modules -type f \( -name 'nixpit_virtmon.ko' -o -name 'nixpit_virtmon.ko.xz' -o -name 'nixpit_virtmon.ko.zst' \) | head -n 1)
+        ko=$(find ${kvmstat}/lib/modules -type f -name 'nixpit_kvmstat.ko*' | head -n 1)
         test -n "$ko"
         cp "$ko" ./
         fname=$(basename "$ko")
@@ -335,83 +289,18 @@ NIX
         touch $out
       '';
 
-      # Run sandboxed end-to-end tests on nixpit-repo and nixpit-secrets CLIs:
-      # pull -> inspect -> encrypt repo SOPS -> push -> pull in 2nd checkout -> edit -> push -> pull.
+      # End-to-end nixpit-repo/nixpit-secrets tests (tests/cli.sh) against local Git repos,
+      # a dummy platform flake and a stub nixos-rebuild, using a private Nix store.
       cli-tests = pkgs.runCommand "nixpit-cli-tests" {
-        nativeBuildInputs = [ pkgs.git pkgs.openssh pkgs.jq pkgs.sops pkgs.age pkgs.nix ];
+        nativeBuildInputs = [ cli.nixpit-repo cli.nixpit-secrets pkgs.git pkgs.jq pkgs.util-linux ];
       } ''
-        set -eu
-        export NIXPIT_STATE_DIR="$TMPDIR/state"
-        export NIXPIT_RUNTIME_DIR="$TMPDIR/run"
-        export GIT_AUTHOR_NAME="NixPit CI"
-        export GIT_AUTHOR_EMAIL="ci@nixpit.local"
-        export GIT_COMMITTER_NAME="NixPit CI"
-        export GIT_COMMITTER_EMAIL="ci@nixpit.local"
-
-        git init --bare "$TMPDIR/remote.git"
-        git clone "$TMPDIR/remote.git" "$TMPDIR/seed"
-        git -C "$TMPDIR/seed" checkout -b main
-        mkdir -p "$TMPDIR/seed/nix"
-        cat > "$TMPDIR/seed/nix/web.nix" <<'NIX'
-        { ... }: {
-          services.nixpit.workloads.containers.web = {
-            image = "docker.io/library/nginx:alpine";
-            ports = [ "8080:80" ];
-          };
-        }
-NIX
-        printf 'services:\n  web:\n    image: alpine:3.20\n' > "$TMPDIR/seed/compose.yaml"
-        printf 'FROM alpine:3.20\n' > "$TMPDIR/seed/Dockerfile"
-        git -C "$TMPDIR/seed" add nix/web.nix compose.yaml Dockerfile
-        git -C "$TMPDIR/seed" commit -m init
-        git -C "$TMPDIR/seed" push origin main
-
-        ${cli.nixpit-repo}/bin/nixpit-repo add p1 "file://$TMPDIR/remote.git" main >/dev/null
-        test "$(stat -c '%a' "$NIXPIT_STATE_DIR/keys/p1.ed25519")" = "600"
-        ${cli.nixpit-repo}/bin/nixpit-repo sync p1
-        inspected=$(${cli.nixpit-repo}/bin/nixpit-repo inspect p1)
-        echo "$inspected" | jq -e '.containers.web.image == "docker.io/library/nginx:alpine"'
-        echo "$inspected" | jq -e '.composeFile == "compose.yaml" and .hasDockerfile == true'
-
-        pub=$(${cli.nixpit-secrets}/bin/nixpit-secrets pubkey)
-        [[ "$pub" == age1* ]]
-        ${cli.nixpit-secrets}/bin/nixpit-secrets sops-config | grep -q "$pub"
-
-        printf 'API_TOKEN=super-secret-v1\nDB_URL=postgres://db\n' | ${cli.nixpit-secrets}/bin/nixpit-secrets repo-set p1 web >/dev/null
-        test -f "$NIXPIT_STATE_DIR/repos/p1/.sops.yaml"
-        ! grep -q 'super-secret-v1' "$NIXPIT_STATE_DIR/repos/p1/secrets/web.sops.env"
-        ${cli.nixpit-secrets}/bin/nixpit-secrets repo-list p1 | jq -e '.secrets == ["web"] and .hasSopsYaml == true'
-        ${cli.nixpit-secrets}/bin/nixpit-secrets repo-get p1 web | grep -q '^API_TOKEN=super-secret-v1$'
-
-        ${cli.nixpit-repo}/bin/nixpit-repo push p1 "encrypt web env"
-
-        # Clone into p2, pull, decrypt & edit env vars, push back, pull in p1
-        ${cli.nixpit-repo}/bin/nixpit-repo add p2 "file://$TMPDIR/remote.git" main >/dev/null
-        ${cli.nixpit-repo}/bin/nixpit-repo sync p2
-        ${cli.nixpit-secrets}/bin/nixpit-secrets repo-get p2 web | grep -q '^API_TOKEN=super-secret-v1$'
-        printf 'API_TOKEN=rotated-secret-v2\nDB_URL=postgres://db2\n' | ${cli.nixpit-secrets}/bin/nixpit-secrets repo-set p2 web >/dev/null
-        ${cli.nixpit-repo}/bin/nixpit-repo push p2 "rotate web env"
-
-        ${cli.nixpit-repo}/bin/nixpit-repo sync p1
-        ${cli.nixpit-secrets}/bin/nixpit-secrets repo-get p1 web | grep -q '^API_TOKEN=rotated-secret-v2$'
-
-        # Plaintext .env files must be rejected by push (fail-closed)
-        printf 'LEAK=plaintext\n' > "$NIXPIT_STATE_DIR/repos/p1/secret.env"
-        if ${cli.nixpit-repo}/bin/nixpit-repo push p1 "should fail" 2>/dev/null; then
-          echo "Expected push with plaintext .env to fail" >&2
-          exit 1
-        fi
-        rm -f "$NIXPIT_STATE_DIR/repos/p1/secret.env"
-
-        ${cli.nixpit-repo}/bin/nixpit-repo keygen p1 --force >/dev/null
-        ${cli.nixpit-repo}/bin/nixpit-repo remove p1 --purge >/dev/null
-        ${cli.nixpit-repo}/bin/nixpit-repo remove p2 --purge >/dev/null
-        test ! -d "$NIXPIT_STATE_DIR/repos/p1"
+        export HOME="$TMPDIR/home" NIX_REMOTE="local?root=$TMPDIR/nix" NIX_CONFIG="experimental-features = nix-command flakes"
+        bash ${./tests/cli.sh}
         touch $out
       '';
 
-      # Verify guest-loader.nix compiles Nix modules, Compose, Dockerfile, Caddy, sops-nix, and VM XMLs.
-      guest-loader-eval = let
+      # Verify workloads.nix compiles Nix modules, Compose, Dockerfile, Caddy, sops-nix, and VM XMLs.
+      workloads-eval = let
         domains = fixtureCfg.virtualisation.libvirt.connections."qemu:///system".domains;
         networks = fixtureCfg.virtualisation.libvirt.connections."qemu:///system".networks;
         pools = fixtureCfg.virtualisation.libvirt.connections."qemu:///system".pools;
@@ -422,6 +311,7 @@ NIX
         hasVhost = fixtureCfg.services.caddy.virtualHosts ? "http://app.home.arpa";
         hasNetUnit = fixtureCfg.systemd.services ? "podman-network-app-net";
         hasComposeUnit = fixtureCfg.systemd.services ? "homelab-compose-test-repo";
+        composeExec = fixtureCfg.systemd.services."homelab-compose-test-repo".serviceConfig.ExecStart;
         composeEnvFiles = fixtureCfg.systemd.services."homelab-compose-test-repo".serviceConfig.EnvironmentFile or [];
         composeSopsPath = fixtureCfg.sops.secrets."nixpit/test-repo/compose".path;
         hasSopsSecret = fixtureCfg.sops.secrets ? "nixpit/test-repo/web";
@@ -442,11 +332,12 @@ NIX
         assert udpPorts == [ 5353 ];
         assert caddyOn && hasVhost && hasNetUnit && hasComposeUnit;
         assert pkgs.lib.elem composeSopsPath composeEnvFiles;
+        assert pkgs.lib.hasInfix (builtins.unsafeDiscardStringContext "-p nixpit-test-repo -f ${fixtureRepo}/compose.yaml up") composeExec;
         assert hasSopsSecret && pkgs.lib.hasPrefix "/run/secrets/nixpit/test-repo/" sopsPath && pkgs.lib.elem sopsPath webEnvFiles;
         assert hasDockerfileUnit && pkgs.lib.hasInfix "--env-file ${dfSecretPath}" dfExec;
         assert pkgs.lib.elem "d /var/lib/web 0755 root root -" tmpRules;
         assert !(pkgs.lib.any (r: pkgs.lib.hasInfix "/etc/nixpit-forbidden" r) tmpRules);
-        pkgs.runCommand "nixpit-guest-loader-eval" {
+        pkgs.runCommand "nixpit-workloads-eval" {
           nativeBuildInputs = [ pkgs.libxml2 ];
         } ''
           test -s ${sopsManifest}
@@ -462,11 +353,11 @@ NIX
           touch $out
         '';
 
-      # Verify guest-loader.nix fails closed on duplicate domains/ports, bad UUIDs, and traversal.
-      guest-loader-failures = let
-        evalRejects = stateDir:
+      # Verify workloads.nix fails closed on duplicate domains/ports, bad UUIDs, and traversal.
+      workloads-failures = let
+        evalRejects = repo:
           let
-            cfg = mkFixtureSystem "${stateDir}";
+            cfg = mkFixtureSystem { bad = repo; };
             res = builtins.tryEval (builtins.deepSeq [
               cfg.networking.firewall.allowedTCPPorts
               cfg.networking.firewall.allowedUDPPorts
@@ -476,7 +367,7 @@ NIX
             ] true);
           in !res.success;
       in
-        assert evalRejects (mkBadState "dup-domain" ''
+        assert evalRejects (mkBadRepo "dup-domain" ''
           { ... }: {
             services.nixpit.workloads.containers = {
               a = { image = "alpine:3.20"; ports = [ "8081:80" ]; domain = "dup.home.arpa"; };
@@ -484,7 +375,7 @@ NIX
             };
           }
         '');
-        assert evalRejects (mkBadState "dup-port" ''
+        assert evalRejects (mkBadRepo "dup-port" ''
           { ... }: {
             services.nixpit.workloads.containers = {
               a = { image = "alpine:3.20"; ports = [ "8080:80" ]; };
@@ -492,22 +383,24 @@ NIX
             };
           }
         '');
-        assert evalRejects (mkBadState "uuid" ''
+        assert evalRejects (mkBadRepo "uuid" ''
           { ... }: {
             services.nixpit.workloads.vms.vm1 = { uuid = "not-a-uuid"; disk = "vm1.qcow2"; };
           }
         '');
-        assert evalRejects (mkBadState "net" ''
+        assert evalRejects (mkBadRepo "net" ''
           { ... }: {
             services.nixpit.workloads.containers.a = { image = "alpine:3.20"; network = "bad;net"; };
           }
         '');
-        assert evalRejects (mkBadState "secret" ''
+        assert evalRejects (mkBadRepo "secret" ''
           { ... }: {
             services.nixpit.workloads.containers.a = { image = "alpine:3.20"; secretName = "../escape"; };
           }
         '');
-        pkgs.runCommand "nixpit-guest-loader-failures" {} ''
+        assert evalRejects (mkBadRepo "repo-name" "{ ... }: { }") == false;
+        assert !(builtins.tryEval (builtins.deepSeq (mkFixtureSystem { "bad;name" = dockerfileRepo; }).systemd.services true)).success;
+        pkgs.runCommand "nixpit-workloads-failures" {} ''
           touch $out
         '';
     };

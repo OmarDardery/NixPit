@@ -2,17 +2,18 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 node --check cockpit/app.js
-node --check cockpit/virtmon/app.js
+node --check cockpit/vmhealth/app.js
 bash -n scripts/install.sh
 bash -n scripts/check.sh
 bash -n scripts/nixpit-repo.sh
 bash -n scripts/nixpit-secrets.sh
+bash -n tests/cli.sh
 python3 - <<'PY'
 import json
 from pathlib import Path
 for path in (
     Path("cockpit/manifest.json"),
-    Path("cockpit/virtmon/manifest.json"),
+    Path("cockpit/vmhealth/manifest.json"),
 ):
     json.loads(path.read_text())
     print("JSON:", path)

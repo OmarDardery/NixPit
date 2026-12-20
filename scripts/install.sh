@@ -1,4 +1,5 @@
-# Existing conventional NixOS installations only; no disk formatting.
+# nixpit-install — add NixPit to an existing conventional NixOS installation (no disk changes).
+# Writes /etc/nixpit/host.json, renders the wrapper flake with nixpit-repo and deploys it.
 set -euo pipefail
 # Run as root once; nested sudo can discard NIX_CONFIG and the packaged PATH.
 if (( EUID != 0 )); then
@@ -34,32 +35,16 @@ echo 'For a stable address, reserve this MAC/IP on your router. Existing network
 echo 'This experimental appliance will enable privileged Cockpit and virtualization services. Use a test host.'
 read -rp 'Continue [y/N]? ' answer
 [[ "$answer" =~ ^[Yy]$ ]] || exit 0
-install -d -m 0700 /etc/nixpit /var/lib/nixpit /var/lib/nixpit/repos /var/lib/nixpit/secrets
-if ! test -f /var/lib/nixpit/repos.json; then printf '[]\n' | tee /var/lib/nixpit/repos.json >/dev/null; fi
-tee /etc/nixpit/flake.nix >/dev/null <<FLAKE
-{
-  inputs.nixpit.url = "$source_uri";
-  inputs.nixpkgs.follows = "nixpit/nixpkgs";
-  outputs = { nixpkgs, nixpit, ... }: {
-    nixosConfigurations.nixpit = nixpkgs.lib.nixosSystem {
-      system = "x86_64-linux";
-      modules = [
-        /etc/nixos/configuration.nix
-        nixpit.nixosModules.default
-        { services.cockpit.allowed-origins = [ "https://$ip_addr:9090" ]; }
-      ];
-    };
-  };
-}
-FLAKE
-printf 'path:/etc/nixpit#nixpit\n' | tee /var/lib/nixpit/hypervisor.flake >/dev/null
+install -d -m 0700 /var/lib/nixpit
+install -d -m 0755 /etc/nixpit
+# host.json holds the only host-specific inputs of the generated wrapper flake.
+jq -n --arg s "$source_uri" --arg o "https://$ip_addr:9090" '{source: $s, origins: [$o]}' \
+  > /etc/nixpit/host.json.tmp && mv -f /etc/nixpit/host.json.tmp /etc/nixpit/host.json
+nixpit-repo render
 if [[ -f /etc/nixpit/flake.lock ]]; then
-  # Re-running the installer must refresh the appliance input, not silently
-  # keep the old revision from the previously generated wrapper lock.
-  nix --extra-experimental-features 'nix-command flakes' flake update nixpit --refresh --flake path:/etc/nixpit
+  # Re-running the installer refreshes the NixPit platform input (and nixpkgs with it).
+  nixpit-repo update-system
 else
-  nix --extra-experimental-features 'nix-command flakes' flake lock path:/etc/nixpit
+  nixpit-repo update-all
 fi
-nixos-rebuild build --impure --flake path:/etc/nixpit#nixpit
-nixos-rebuild switch --impure --flake path:/etc/nixpit#nixpit
 printf 'Cockpit: https://%s:9090\n' "$ip_addr"

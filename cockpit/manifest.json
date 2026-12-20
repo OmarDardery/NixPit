@@ -1,8 +1,8 @@
 {
   "version": 0,
   "tools": {
-    "homelab-gitops": {
-      "label": "NixPit Workloads",
+    "nixpit": {
+      "label": "NixPit",
       "path": "index.html"
     }
   }
