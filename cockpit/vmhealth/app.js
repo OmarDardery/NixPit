@@ -17,6 +17,8 @@ async function vmName(pid) {
 // Our guess, from how many times a second each thing happens.
 // We picked these limits ourselves; they are not measured on real VMs.
 function diagnose(vm) {
+  // a VM that is running always makes KVM step in now and then; never means it stopped
+  if (vm.pauses === 0) return "Not running";
   const devices = vm.ports + vm.devmem;
   // every wake-up also touches a device a little, so compare the two
   if (devices > 1000 && devices > 3 * vm.halts) return "Old pretend hardware";

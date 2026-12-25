@@ -48,6 +48,7 @@ Read it with `journalctl -k -g nixpit_kvmstat`. The numbers are totals since the
 
 | Status | When |
 |---|---|
+| Not running | `pauses` did not grow at all: the VM is paused or stuck |
 | Old pretend hardware | `ports` + `devmem` over 1000 a second, and over 3 times `halts` |
 | Busy doing nothing | `halts` over 1000 a second |
 | Greedy: never rests | `halts` under 1 a second while `pauses` is over 100 a second |
