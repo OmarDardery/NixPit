@@ -27,6 +27,10 @@ Auto-sync stays disabled until health checks after switch are implemented.
 
 Repo Nix modules set `services.nixpit.workloads.containers.<name>` (image, ports, volumes, network, domain, env, dependsOn, USB devices, `secretName`, `repo`) and `services.nixpit.workloads.vms.<name>` (UUID, vCPUs, memory, existing disk, network, USB vendor:product IDs, active), or any NixOS option. Compose files and Dockerfiles stay standard and are run from the locked store path under a stable project name (`nixpit-<repo>`). Bind-mount directories are created only under approved data roots; public TCP/UDP ports open the firewall; loopback bindings do not. Duplicate ports or domains, bad identifiers, path traversal and ambiguous secrets fail evaluation.
 
+## Host-flake mode
+
+With `services.nixpit.selfManaged = false`, a host's own flake imports `nixosModules.default` and there is no `/etc/nixpit` wrapper. `nixpit-repo` then only answers `list` and `status` from the repositories that flake loads; every other command, and so every secret edit, is refused. The transaction and rollback guarantees above do not apply: they are that flake's responsibility.
+
 ## Kernel module
 
 See [kernel-module.md](kernel-module.md).

@@ -1,13 +1,16 @@
 # Shared CLI script derivations wrapped with pkgs.writeShellApplication.
 # Reused by modules/host.nix and flake.nix so runtimeInputs stay in one place.
 # nixos-rebuild is taken from the host's PATH so it matches the running system.
-{ pkgs }:
+# `externalRepos` (repo name -> source) makes the CLIs read-only: the host's own flake deploys.
+{ pkgs, externalRepos ? null }:
 
 rec {
   nixpit-repo = pkgs.writeShellApplication {
     name = "nixpit-repo";
     runtimeInputs = with pkgs; [ git openssh jq coreutils util-linux nix ];
-    text = builtins.readFile ./nixpit-repo.sh;
+    text = pkgs.lib.optionalString (externalRepos != null) ''
+      export NIXPIT_EXTERNAL_REPOS=${pkgs.lib.escapeShellArg (builtins.toJSON externalRepos)}
+    '' + builtins.readFile ./nixpit-repo.sh;
   };
 
   nixpit-secrets = pkgs.writeShellApplication {

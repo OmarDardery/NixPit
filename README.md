@@ -44,6 +44,38 @@ sudo nix --extra-experimental-features 'nix-command flakes' run --refresh github
 
 The installer writes `/etc/nixpit/host.json` (platform source and the LAN Cockpit origin), renders the wrapper flake and deploys it. Your host configuration is imported unchanged. Open `https://<server-ip>:9090`, then **NixPit**: add a repository, add the shown deploy key to it (write access if you want to edit secrets from the panel), and click **Update**.
 
+## Use from an existing flake
+
+If your host already has its own flake, load NixPit as a module instead of running the installer:
+
+```nix
+{
+  inputs.nixpit = {
+    url = "github:OmarDardery/NixPit";
+    inputs.nixpkgs.follows = "nixpkgs";
+  };
+  outputs = { nixpkgs, nixpit, ... }: {
+    nixosConfigurations.myhost = nixpkgs.lib.nixosSystem {
+      system = "x86_64-linux";
+      modules = [
+        ./configuration.nix
+        nixpit.nixosModules.default
+        { services.nixpit = { enable = true; selfManaged = false; }; }
+      ];
+    };
+  };
+}
+```
+
+| Option (`services.nixpit.*`) | Default | Meaning |
+|---|---|---|
+| `enable` | `true` | Turns the whole platform on or off, including Cockpit |
+| `selfManaged` | `true` | `false`: your flake deploys. The panel only lists repositories, and `nixpit-repo` refuses to change anything |
+| `vmNetwork.dns` | `true` | `false`: libvirt leaves port 53 to a DNS server already on the host (such as AdGuard Home), which VMs then use |
+| `kvmstat.enable` | `true` | The VM Health panel and its kernel module |
+
+Declare workloads directly in your configuration, or load repositories with `(nixpit.lib.repoModule { media = inputs.media; })`. If you reach Cockpit through a hostname, add it to `services.cockpit.allowed-origins`.
+
 ## Layout
 
 - `flake.nix` — host module, `lib.repoModule`, installer, kernel module package, checks, NixOS VM test

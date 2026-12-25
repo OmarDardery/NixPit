@@ -342,6 +342,40 @@ YAML
           touch $out
         '';
 
+      # Load NixPit as a module of another host's flake: that flake keeps control of updates,
+      # port 53 stays free for its own DNS server, and `enable = false` leaves the host alone.
+      host-flake = let
+        hostCfg = settings: (nixpkgs.lib.nixosSystem {
+          inherit system;
+          modules = [
+            self.nixosModules.default
+            (repoModule { test-repo = fixtureRepo; })
+            {
+              system.stateVersion = "25.11";
+              boot.loader.grub.enable = false;
+              fileSystems."/" = { device = "/dev/vda"; fsType = "ext4"; };
+              services.nixpit = settings;
+            }
+          ];
+        }).config;
+        on = hostCfg { selfManaged = false; vmNetwork.dns = false; };
+        off = hostCfg { enable = false; };
+        cliOf = cfg: pkgs.lib.findFirst (p: pkgs.lib.getName p == "nixpit-repo") null cfg.environment.systemPackages;
+        network = (builtins.head on.virtualisation.libvirt.connections."qemu:///system".networks).definition;
+      in
+        assert on.services.cockpit.enable && on.virtualisation.libvirtd.enable;
+        assert !(pkgs.lib.hasInfix "/var/lib/nixpit/ssh/config" on.programs.ssh.extraConfig);
+        assert !off.services.cockpit.enable && !off.virtualisation.libvirtd.enable && !off.virtualisation.podman.enable;
+        assert off.sops.secrets == { } && off.virtualisation.oci-containers.containers == { } && cliOf off == null;
+        pkgs.runCommand "nixpit-host-flake" { nativeBuildInputs = [ pkgs.jq pkgs.libxml2 pkgs.libvirt ]; } ''
+          ${cliOf on}/bin/nixpit-repo status | jq -e '.external and .repos[0].name == "test-repo"'
+          if ${cliOf on}/bin/nixpit-repo update-all; then exit 1; fi
+          grep -q '<dns enable="no"' ${network}
+          grep -q 'dhcp-option=option:dns-server,192.168.122.1' ${network}
+          virt-xml-validate ${network} network
+          touch $out
+        '';
+
       # Verify workloads.nix fails closed on duplicate domains/ports, bad UUIDs, and traversal.
       workloads-failures = let
         evalRejects = repo:

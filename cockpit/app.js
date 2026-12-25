@@ -8,6 +8,7 @@ const NAME_RE = /^[a-zA-Z0-9][a-zA-Z0-9_-]*$/;
 const logsEl = $("logs");
 let repos = [];
 let busy = false;
+let external = false;
 
 function toast(msg, kind = "") {
   const el = document.createElement("div");
@@ -55,8 +56,23 @@ async function run(cmd, { input, label } = {}) {
   }
 }
 
+// On a host deployed from its own flake, hide everything that only NixPit's own flake can do.
+function showMode() {
+  $("external-note").hidden = !external;
+  document.querySelectorAll(".self-managed").forEach(el => { el.style.display = external ? "none" : ""; });
+}
+
 function renderRepos() {
   const body = $("repo-rows");
+  if (external) {
+    body.innerHTML = repos.map(r => `
+      <tr>
+        <td><strong>${esc(r.name)}</strong></td>
+        <td class="mono">${esc(r.url)}</td>
+        <td colspan="3" class="muted">set by the host flake</td>
+      </tr>`).join("") || `<tr><td colspan="5" class="muted">The host flake loads no repositories.</td></tr>`;
+    return;
+  }
   if (!repos.length) {
     body.innerHTML = `<tr><td colspan="5" class="muted">No repositories yet. Add one below, give its deploy key read access (write access to edit secrets), then click Update.</td></tr>`;
   } else {
@@ -83,14 +99,20 @@ async function refresh() {
   try {
     const st = JSON.parse(await capture(["nixpit-repo", "status"]));
     repos = st.repos || [];
+    external = st.external === true;
+    showMode();
     renderRepos();
     const last = st.last;
-    const pill = $("last-status");
-    pill.className = `pill ${!last ? "" : last.result === "ok" ? "pill-ok" : "pill-err"}`;
-    pill.lastElementChild.textContent = !last ? "never updated" : last.result === "ok" ? "deployed" : "last update failed";
-    $("stat-last").textContent = last ? `${last.target}: ${last.message} (${new Date(last.at).toLocaleString()})` : "—";
-    $("stat-platform").textContent = short(st.system?.nixpit?.rev);
-    $("stat-nixpkgs").textContent = short(st.system?.nixpkgs?.rev);
+    if (external) {
+      $("last-status").lastElementChild.textContent = "host flake";
+    } else {
+      const pill = $("last-status");
+      pill.className = `pill ${!last ? "" : last.result === "ok" ? "pill-ok" : "pill-err"}`;
+      pill.lastElementChild.textContent = !last ? "never updated" : last.result === "ok" ? "deployed" : "last update failed";
+      $("stat-last").textContent = last ? `${last.target}: ${last.message} (${new Date(last.at).toLocaleString()})` : "—";
+      $("stat-platform").textContent = short(st.system?.nixpit?.rev);
+      $("stat-nixpkgs").textContent = short(st.system?.nixpkgs?.rev);
+    }
   } catch (e) {
     $("repo-rows").innerHTML = `<tr><td colspan="5" class="alert-err">${esc(e.message || e)}</td></tr>`;
   }

@@ -272,7 +272,7 @@ in {
     };
   };
 
-  config = {
+  config = lib.mkIf config.services.nixpit.enable {
     sops.secrets = repoSopsSecrets;
 
     systemd.tmpfiles.rules = lib.unique (lib.concatLists (lib.mapAttrsToList (name: c:

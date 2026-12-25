@@ -10,6 +10,10 @@
 #       updates are committed to the local git history of $FLAKE_DIR.
 # Why:  The deployed state is exactly "flake.lock + host config", so every revision the
 #       host ran is recorded, and SSH keys stay in host state, never in Git or the store.
+#
+# External mode: when NixPit is a module in the host's own flake
+# (`services.nixpit.selfManaged = false`), the wrapper sets NIXPIT_EXTERNAL_REPOS to a JSON
+# object of repo name -> source. Only `list` and `status` work then; that flake deploys.
 
 set -euo pipefail
 
@@ -24,6 +28,7 @@ KEYS_DIR="${STATE_DIR}/keys"
 SSH_DIR="${STATE_DIR}/ssh"
 STATUS_FILE="${STATE_DIR}/status.json"
 HOST_FILE="${FLAKE_DIR}/host.json"
+EXTERNAL_REPOS="${NIXPIT_EXTERNAL_REPOS:-}"
 NIX=(nix --extra-experimental-features 'nix-command flakes')
 
 die() {
@@ -217,6 +222,10 @@ transaction() {
 
 # `list` — JSON array of repos with their locked revision and public deploy key.
 cmd_list() {
+  if [[ -n "$EXTERNAL_REPOS" ]]; then
+    jq -c 'to_entries | map({name: .key, url: .value, branch: null, pubkey: "", rev: null, lastModified: null})' <<< "$EXTERNAL_REPOS"
+    return
+  fi
   ensure_dirs
   local lock='{}' row name pub
   [[ -f "${FLAKE_DIR}/flake.lock" ]] && lock="$(cat "${FLAKE_DIR}/flake.lock")"
@@ -233,10 +242,14 @@ cmd_list() {
 # `status` — last update result, system input revisions and the repo list.
 cmd_status() {
   local last='null' system='{}'
+  if [[ -n "$EXTERNAL_REPOS" ]]; then
+    jq -n --argjson repos "$(cmd_list)" '{external: true, last: null, system: {}, repos: $repos}'
+    return
+  fi
   [[ -f "$STATUS_FILE" ]] && last="$(cat "$STATUS_FILE")"
   [[ -f "${FLAKE_DIR}/flake.lock" ]] && system="$(jq -c '{nixpit: (.nodes.nixpit.locked // null), nixpkgs: (.nodes[.nodes.nixpit.inputs.nixpkgs // "nixpkgs"].locked // null)}' "${FLAKE_DIR}/flake.lock")"
   jq -n --argjson last "$last" --argjson system "$system" --argjson repos "$(cmd_list)" \
-    '{last: $last, system: $system, repos: $repos}'
+    '{external: false, last: $last, system: $system, repos: $repos}'
 }
 
 # `add <name> <url> [branch]` — register a repo and create its deploy key (no deploy yet).
@@ -358,6 +371,9 @@ cmd_git_url() {
 
 sub="${1:-}"
 shift || true
+if [[ -n "$EXTERNAL_REPOS" && "$sub" != list && "$sub" != status ]]; then
+  die "updates are managed by the host's own flake; change and rebuild that flake instead"
+fi
 case "$sub" in
   list) cmd_list "$@" ;;
   status) cmd_status "$@" ;;

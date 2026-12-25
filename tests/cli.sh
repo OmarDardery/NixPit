@@ -132,4 +132,20 @@ nixpit-secrets repo-list lab | jq -e '.secrets == []' >/dev/null || fail "repo-d
 [[ -z "$(find "$T/run" -mindepth 1 -maxdepth 1 -type d)" ]] || fail "temporary clones cleaned up"
 pass "secrets are encrypted, pushed, readable, deletable and leave no plaintext behind"
 
+# --- external mode: the host's own flake owns updates ---
+ext() { NIXPIT_EXTERNAL_REPOS='{"showcase":"/nix/store/x-showcase"}' NIXPIT_STATE_DIR="$T/ext-state" NIXPIT_FLAKE_DIR="$T/ext-etc" "$@"; }
+calls="$(wc -l < "$T/rebuild.log")"
+ext nixpit-repo status | jq -e '.external and .last == null and (.repos | map(.name)) == ["showcase"] and .repos[0].url == "/nix/store/x-showcase"' >/dev/null || fail "external status"
+ext nixpit-repo list | jq -e 'length == 1' >/dev/null || fail "external list"
+for c in "add x file://$T/remote.git" "remove showcase" "keygen showcase" "update showcase" update-all update-system rollback render "git-url showcase"; do
+  # shellcheck disable=SC2086
+  expect_fail ext nixpit-repo $c
+done
+msg="$(ext nixpit-repo update-all 2>&1 || true)"
+[[ "$msg" == *"host's own flake"* ]] || fail "external refusal explains why"
+[[ ! -e "$T/ext-state" && ! -e "$T/ext-etc" ]] || fail "external mode writes no state"
+[[ "$(wc -l < "$T/rebuild.log")" == "$calls" ]] || fail "external mode never rebuilds"
+jq -e '.external == false' <(nixpit-repo status) >/dev/null || fail "normal mode is not external"
+pass "external mode is read-only and lists the host flake's repos"
+
 echo "all CLI tests passed"
