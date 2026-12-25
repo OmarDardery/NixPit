@@ -9,46 +9,24 @@
 <body>
   <header class="topbar">
     <div class="topbar-inner">
-      <div class="brand">
-        <span>VM Health</span>
-        <span class="pill" id="mod-status"><span class="dot"></span><span>…</span></span>
-      </div>
-      <div class="row">
-        <span class="muted">Refresh every 2 s</span>
-        <button id="btn-reset" class="sm danger" title="Zero all counters in nixpit_kvmstat">Reset counters</button>
-      </div>
+      <div class="brand"><span>VM Health</span></div>
+      <div class="row"><span class="muted">Refresh every 5 s</span></div>
     </div>
   </header>
   <main class="container">
     <section class="card">
       <div class="row between">
-        <h3>Per-VM KVM activity</h3>
-        <span class="muted">From <code>nixpit_kvmstat.ko</code> (KVM tracepoints). Rates are per second over the last interval.</span>
+        <h3>How each VM is doing</h3>
+        <span class="muted">Likely diagnosis, from the last 20 seconds of the log.</span>
       </div>
       <div class="table-wrap">
         <table>
           <thead>
-            <tr>
-              <th>VM</th><th>PID</th>
-              <th title="Share of one host CPU spent running guest code">Guest CPU</th>
-              <th title="VM exits per second: each is a trap from the guest into the hypervisor">Exits/s</th>
-              <th title="Port I/O + MMIO exits per second (emulated device traffic)">I/O exits/s</th>
-              <th title="Exits that had to be handled by QEMU in userspace">QEMU exits/s</th>
-              <th title="Share of one host CPU the vCPUs spent halted or halt-polling">Halted</th>
-              <th></th>
-            </tr>
+            <tr><th>VM</th><th>Status</th></tr>
           </thead>
-          <tbody id="vm-rows"><tr><td colspan="8" class="muted">Loading…</td></tr></tbody>
+          <tbody id="vm-rows"><tr><td colspan="2" class="muted">Loading…</td></tr></tbody>
         </table>
       </div>
-      <p class="muted" style="margin-top: 0.75rem;">
-        <strong>Noisy</strong> marks a VM whose exit rate is far above the others: it is trapping into the host often
-        (device emulation, timers, interrupts) and slows its neighbours. Virtio devices usually fix high I/O exits.
-      </p>
-    </section>
-    <section class="card">
-      <h3>Probes</h3>
-      <div id="probes" class="row"></div>
     </section>
   </main>
   <script src="app.js"></script>

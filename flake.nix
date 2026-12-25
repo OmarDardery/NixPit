@@ -156,7 +156,7 @@ YAML
       default = cli.nixpit-install;
       inherit kvmstat;
 
-      # Disposable NixOS VM test: nixpit_kvmstat.ko attaches to KVM and accounts a real
+      # Disposable NixOS VM test: nixpit_kvmstat.ko logs the events of a real
       # guest, Libvirt/NixVirt and Cockpit plugins are present, and a repo secret pinned
       # through `lib.repoModule` is decrypted into RAM by sops-nix.
       vm-test = pkgs.testers.runNixOSTest {
@@ -175,40 +175,29 @@ YAML
           system.activationScripts.setupSecrets.deps = [ "seedVmAgeKey" ];
         };
         testScript = ''
-          import json, time
-
           machine.start()
           machine.wait_for_unit("multi-user.target")
           machine.wait_for_unit("libvirtd.service")
           machine.wait_for_unit("cockpit.socket")
           machine.succeed("systemctl show -p Result nixvirt.service | grep -q 'Result=success'")
 
-          # 1. Kernel module loads, exposes /proc and attaches to kvm.ko tracepoints.
+          # 1. The kernel module is loaded and its thread is running.
           assert "nixpit_kvmstat" in machine.succeed("lsmod")
-          status = json.loads(machine.succeed("cat /proc/nixpit_kvmstat/status"))
-          assert status["module"] == "nixpit_kvmstat", status
-          if status["kvm_loaded"]:
-            assert all(status["probes"].values()), status
-          machine.fail("printf 'bogus\n' > /proc/nixpit_kvmstat/control")
-          machine.succeed("printf 'reset\n' > /proc/nixpit_kvmstat/control")
+          machine.succeed("pgrep -x nixpit_kvmstat")
 
-          # 2. With nested KVM, a real guest is accounted under its QEMU pid.
+          # 2. With nested KVM, a real guest is logged under its QEMU pid.
           if machine.succeed("test -e /dev/kvm && echo yes || echo no").strip() == "yes":
             machine.succeed("qemu-system-x86_64 -accel kvm -m 64 -display none -nodefaults -daemonize -pidfile /run/q.pid")
-            time.sleep(3)
             pid = int(machine.succeed("cat /run/q.pid"))
-            vms = [json.loads(l) for l in machine.succeed("cat /proc/nixpit_kvmstat/vms").splitlines() if l.strip()]
-            mine = [v for v in vms if v["pid"] == pid]
-            assert mine and mine[0]["exits"] > 0 and mine[0]["guest_ns"] > 0, vms
+            machine.wait_until_succeeds(f"journalctl -k | grep -E 'nixpit_kvmstat: pid={pid} pauses=[1-9]'")
             machine.succeed(f"kill {pid}")
-            machine.wait_until_succeeds(f"! grep -q '\"pid\":{pid},' /proc/nixpit_kvmstat/vms")
           else:
-            print("SKIP: /dev/kvm unavailable (no nested virtualization); exit accounting not exercised")
+            print("SKIP: /dev/kvm unavailable (no nested virtualization); event counting not exercised")
 
           # 3. The module unloads and reloads cleanly while kvm stays loaded.
           machine.succeed("rmmod nixpit_kvmstat")
           machine.succeed("modprobe nixpit_kvmstat")
-          assert json.loads(machine.succeed("cat /proc/nixpit_kvmstat/status"))["module"] == "nixpit_kvmstat"
+          machine.succeed("pgrep -x nixpit_kvmstat")
 
           # 4. Libvirt default network & pool, Cockpit plugins.
           assert "active" in machine.succeed("virsh net-list --all")

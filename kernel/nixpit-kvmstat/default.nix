@@ -5,7 +5,7 @@
 
 stdenv.mkDerivation {
   pname = "nixpit-kvmstat";
-  version = "2.0.0-${kernel.version}";
+  version = "4.0.0-${kernel.version}";
 
   src = ./.;
 
@@ -20,7 +20,7 @@ stdenv.mkDerivation {
   installTargets = [ "modules_install" ];
 
   meta = with lib; {
-    description = "NixPit Linux kernel module for per-VM KVM statistics";
+    description = "NixPit Linux kernel module for per-VM event counts";
     license = licenses.gpl2Only;
     platforms = [ "x86_64-linux" ];
   };

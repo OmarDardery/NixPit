@@ -21,7 +21,7 @@ NixOS host: KVM/Libvirt (NixVirt), Podman, Caddy, sops-nix, Cockpit, nixpit_kvms
 - An update is a transaction under one host-wide lock: if locking, building or switching fails, the previous `flake.lock` is restored; a failed switch also rolls back to the previous generation. **Rollback** switches to the previous generation and restores the previous lock. Rollback never restores container volumes or VM disks.
 - **Secrets** live SOPS-encrypted in each repo (`secrets/<name>.sops.env`, `.sops.yaml` with the host Age key). The panel edits them through a temporary clone in `/run`, pushes ciphertext only, and sops-nix decrypts them into RAM at `/run/secrets/nixpit/<repo>/<name>`.
 - Each repo gets its own ed25519 deploy key and an SSH host alias (`nixpit-<repo>`), so `nix` and `git` use the right key without it ever entering Git or the Nix store.
-- **VM Health** shows per-VM guest CPU, VM-exit rate, emulated-I/O exits, QEMU exits and halt time from the `nixpit_kvmstat` kernel module, and flags noisy VMs.
+- **VM Health** shows each VM's likely diagnosis (healthy, old pretend hardware, busy doing nothing, or greedy), from what the `nixpit_kvmstat` kernel module logs.
 
 ## Workload repository
 
