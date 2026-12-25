@@ -205,6 +205,8 @@ YAML
           for p in ("nixpit", "nixpit-vmhealth"):
             machine.succeed(f"test -r /etc/cockpit/share/cockpit/{p}/manifest.json")
             machine.succeed(f"test -r /etc/cockpit/share/cockpit/{p}/theme.css")
+            machine.succeed(f"test -r /etc/cockpit/share/cockpit/{p}/theme.js")
+            machine.succeed(f"test -r /etc/cockpit/share/cockpit/{p}/fonts/geist.woff2")
 
           # 5. Repo module imported and its SOPS secret decrypted into RAM only.
           assert machine.succeed("cat /etc/nixpit-vm-repo").strip() == "loaded"

@@ -40,7 +40,7 @@ let
     '';
 
   # Package a Cockpit web plugin directory into /share/cockpit/<dest>/ along with
-  # the shared Vercel dark stylesheet (cockpit/theme.css).
+  # the shared theme: stylesheet, light/dark switch and fonts (no outside requests).
   # passthru.cockpitPath = [] tells NixOS's services.cockpit module where to link it.
   mkCockpitPlugin = { pname, version, src, dest }: pkgs.stdenv.mkDerivation {
     inherit pname version src;
@@ -49,6 +49,8 @@ let
       mkdir -p $out/share/cockpit/${dest}
       cp manifest.json index.html app.js $out/share/cockpit/${dest}/
       cp ${../cockpit/theme.css} $out/share/cockpit/${dest}/theme.css
+      cp ${../cockpit/theme.js} $out/share/cockpit/${dest}/theme.js
+      cp -r ${../cockpit/fonts} $out/share/cockpit/${dest}/fonts
     '';
   };
 

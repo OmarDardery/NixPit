@@ -1,22 +1,23 @@
 <!DOCTYPE html>
-<html>
+<html lang="en">
 <head>
   <meta charset="utf-8">
   <title>VM Health</title>
   <script src="../base1/cockpit.js"></script>
+  <script src="theme.js"></script>
   <link rel="stylesheet" href="theme.css">
 </head>
 <body>
   <header class="topbar">
     <div class="topbar-inner">
-      <div class="brand"><span>VM Health</span></div>
+      <h1 class="name">VM Health<span>.</span></h1>
       <div class="row"><span class="muted">Refresh every 5 s</span></div>
     </div>
   </header>
   <main class="container">
     <section class="card">
       <div class="row between">
-        <h3>How each VM is doing</h3>
+        <h2>How each VM is doing</h2>
         <span class="muted">Likely diagnosis, from the last 20 seconds of the log.</span>
       </div>
       <div class="table-wrap">

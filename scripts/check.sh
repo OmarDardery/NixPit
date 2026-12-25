@@ -2,6 +2,7 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 node --check cockpit/app.js
+node --check cockpit/theme.js
 node --check cockpit/vmhealth/app.js
 bash -n scripts/install.sh
 bash -n scripts/check.sh

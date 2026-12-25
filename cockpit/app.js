@@ -59,7 +59,7 @@ async function run(cmd, { input, label } = {}) {
 // On a host deployed from its own flake, hide everything that only NixPit's own flake can do.
 function showMode() {
   $("external-note").hidden = !external;
-  document.querySelectorAll(".self-managed").forEach(el => { el.style.display = external ? "none" : ""; });
+  document.querySelectorAll(".self-managed").forEach(el => { el.hidden = external; });
 }
 
 function renderRepos() {
@@ -82,11 +82,11 @@ function renderRepos() {
         <td class="mono">${esc(r.url)}</td>
         <td class="mono">${esc(r.branch)}</td>
         <td class="mono" title="${esc(r.rev || "")}">${r.rev ? `${esc(short(r.rev))} <span class="muted">${esc(when(r.lastModified))}</span>` : '<span class="muted">not deployed</span>'}</td>
-        <td class="row">
-          <button class="sm primary" data-act="update" data-i="${i}">Update</button>
+        <td><div class="row">
+          <button class="sm" data-act="update" data-i="${i}">Update</button>
           <button class="sm" data-act="key" data-i="${i}">Deploy key</button>
           <button class="sm danger" data-act="remove" data-i="${i}">Remove</button>
-        </td>
+        </div></td>
       </tr>`).join("");
   }
   const sel = $("sec-repo");
@@ -104,17 +104,17 @@ async function refresh() {
     renderRepos();
     const last = st.last;
     if (external) {
-      $("last-status").lastElementChild.textContent = "host flake";
+      $("last-status").textContent = "host flake";
     } else {
       const pill = $("last-status");
       pill.className = `pill ${!last ? "" : last.result === "ok" ? "pill-ok" : "pill-err"}`;
-      pill.lastElementChild.textContent = !last ? "never updated" : last.result === "ok" ? "deployed" : "last update failed";
+      pill.textContent = !last ? "never updated" : last.result === "ok" ? "deployed" : "last update failed";
       $("stat-last").textContent = last ? `${last.target}: ${last.message} (${new Date(last.at).toLocaleString()})` : "—";
       $("stat-platform").textContent = short(st.system?.nixpit?.rev);
       $("stat-nixpkgs").textContent = short(st.system?.nixpkgs?.rev);
     }
   } catch (e) {
-    $("repo-rows").innerHTML = `<tr><td colspan="5" class="alert-err">${esc(e.message || e)}</td></tr>`;
+    $("repo-rows").innerHTML = `<tr><td colspan="5" class="error-text">${esc(e.message || e)}</td></tr>`;
   }
   try {
     const gen = await capture(["readlink", "/nix/var/nix/profiles/system"]);

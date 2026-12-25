@@ -1,46 +1,39 @@
 <!DOCTYPE html>
-<html>
+<html lang="en">
 <head>
   <meta charset="utf-8">
   <title>NixPit</title>
   <script src="../base1/cockpit.js"></script>
+  <script src="theme.js"></script>
   <link rel="stylesheet" href="theme.css">
 </head>
 <body>
   <header class="topbar">
     <div class="topbar-inner">
       <div class="brand">
-        <span class="brand-mark" aria-hidden="true">
-          <svg width="16" height="16" viewBox="0 0 16 16" fill="currentColor"><path d="M8 1.5L15 14H1L8 1.5z"/></svg>
-        </span>
-        <span>NixPit</span>
-        <span class="pill" id="last-status"><span class="dot"></span><span>…</span></span>
+        <h1 class="name">NixPit<span>.</span></h1>
+        <span class="pill" id="last-status">…</span>
       </div>
       <div class="row self-managed">
         <button id="btn-update-all" class="primary" title="Pull the newest commit of every repo and deploy">Update all</button>
-        <button id="btn-update-system" class="warn" title="Update the NixPit platform and nixpkgs, then deploy">Update system</button>
-        <button id="btn-rollback" class="danger" title="Switch to the previous OS generation">Rollback</button>
+        <button id="btn-update-system" title="Update the NixPit platform and nixpkgs, then deploy">Update system</button>
+        <button id="btn-rollback" title="Switch to the previous OS generation">Rollback</button>
       </div>
     </div>
   </header>
 
   <main class="container">
-    <section class="card" id="external-note" hidden>
-      This host is deployed from its own flake, which includes NixPit. Update, roll back and edit secrets there; this page shows what that flake loads.
-    </section>
-
-    <div class="telemetry-strip">
-      <div class="row" style="gap: 1.25rem;">
-        <span class="telemetry-item">Generation <strong id="stat-gen">…</strong></span>
-        <span class="telemetry-item self-managed">Platform <strong id="stat-platform" class="mono">…</strong></span>
-        <span class="telemetry-item self-managed">nixpkgs <strong id="stat-nixpkgs" class="mono">…</strong></span>
-        <span class="telemetry-item self-managed">Last update <strong id="stat-last">…</strong></span>
-      </div>
-    </div>
+    <dl class="panel">
+      <div><dt>Generation</dt><dd id="stat-gen" class="big">…</dd></div>
+      <div id="external-note" hidden><dt>Deployed by</dt><dd>This host's own flake, which includes NixPit. Update, roll back and edit secrets there; this page shows what that flake loads.</dd></div>
+      <div class="self-managed"><dt>Platform</dt><dd id="stat-platform" class="mono">…</dd></div>
+      <div class="self-managed"><dt>nixpkgs</dt><dd id="stat-nixpkgs" class="mono">…</dd></div>
+      <div class="self-managed"><dt>Last update</dt><dd id="stat-last">…</dd></div>
+    </dl>
 
     <section class="card">
       <div class="row between">
-        <h3>Repositories</h3>
+        <h2>Repositories</h2>
         <span class="muted self-managed">Each repo is a pinned flake input. <strong>Update</strong> fetches its branch head and deploys; failures keep the previous revision.</span>
       </div>
       <div class="table-wrap">
@@ -52,37 +45,37 @@
     </section>
 
     <section class="card self-managed">
-      <h3>Add repository</h3>
+      <h2>Add repository</h2>
       <div class="form-grid">
         <label>Name<input id="add-name" placeholder="media" pattern="[a-zA-Z0-9][a-zA-Z0-9_-]*"></label>
         <label>Branch<input id="add-branch" value="main"></label>
         <label class="span-2">Git URL<input id="add-url" placeholder="git@github.com:you/homelab-media.git"></label>
       </div>
       <button id="btn-add">Add</button>
-      <div id="add-result" class="muted" style="margin-top: 0.75rem;"></div>
+      <div id="add-result" class="muted gap-above"></div>
     </section>
 
     <section class="card self-managed">
       <div class="row between">
-        <h3>Secrets</h3>
+        <h2>Secrets</h2>
         <span class="muted">Stored SOPS-encrypted in <code>secrets/&lt;name&gt;.sops.env</code> of the repo; decrypted only into RAM on the host.</span>
       </div>
-      <div class="row" style="margin-bottom: 0.75rem;">
-        <select id="sec-repo"></select>
+      <div class="row gap-below">
+        <select id="sec-repo" aria-label="Repository"></select>
         <button id="btn-sec-load" class="sm">Load</button>
-        <select id="sec-name"></select>
-        <input id="sec-new" placeholder="new secret name" size="16">
+        <select id="sec-name" aria-label="Secret"></select>
+        <input id="sec-new" aria-label="New secret name" placeholder="new secret name" size="16">
       </div>
-      <textarea id="sec-body" rows="6" placeholder="KEY=VALUE per line" spellcheck="false"></textarea>
-      <div class="row" style="margin-top: 0.75rem;">
-        <button id="btn-sec-save" class="primary">Encrypt, push &amp; update</button>
+      <textarea id="sec-body" aria-label="Secret contents" rows="6" placeholder="KEY=VALUE per line" spellcheck="false"></textarea>
+      <div class="row gap-above">
+        <button id="btn-sec-save">Encrypt, push &amp; update</button>
         <button id="btn-sec-delete" class="danger">Delete secret</button>
         <span class="muted" id="sec-key"></span>
       </div>
     </section>
 
     <section class="card self-managed">
-      <div class="row between"><h3>Output</h3><button id="btn-clear" class="sm">Clear</button></div>
+      <div class="row between"><h2>Output</h2><button id="btn-clear" class="sm">Clear</button></div>
       <pre id="logs"></pre>
     </section>
   </main>
