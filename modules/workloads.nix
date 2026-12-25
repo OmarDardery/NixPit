@@ -44,17 +44,20 @@ let
   repoData = lib.mapAttrsToList (rawName: src:
     let
       name = assertIdent "repository" rawName;
-      dir = toString src;
+      # Read a path value (a folder in the host's flake) in place: its store copy does not
+      # exist yet while evaluating without building. `dir` is that copy, for the units.
+      root = if builtins.isPath src then src else toString src;
+      dir = "${root}";
       composeFile =
-        if builtins.pathExists "${dir}/compose.yaml" then "compose.yaml"
-        else if builtins.pathExists "${dir}/docker-compose.yml" then "docker-compose.yml"
+        if builtins.pathExists (root + "/compose.yaml") then "compose.yaml"
+        else if builtins.pathExists (root + "/docker-compose.yml") then "docker-compose.yml"
         else null;
       secretNames = map (f: assertIdent "secret" (lib.removeSuffix ".sops.env" f))
-        (listDirWithSuffix "${dir}/secrets" ".sops.env");
+        (listDirWithSuffix (root + "/secrets") ".sops.env");
     in {
-      inherit name dir composeFile secretNames;
+      inherit name root dir composeFile secretNames;
       hasCompose = composeFile != null;
-      hasStandaloneDockerfile = builtins.pathExists "${dir}/Dockerfile" && composeFile == null;
+      hasStandaloneDockerfile = builtins.pathExists (root + "/Dockerfile") && composeFile == null;
     }
   ) config.services.nixpit.repoSources;
 
@@ -67,7 +70,7 @@ let
     map (sec: {
       name = "nixpit/${r.name}/${sec}";
       value = {
-        sopsFile = "${r.dir}/secrets/${sec}.sops.env";
+        sopsFile = r.root + "/secrets/${sec}.sops.env";
         format = "dotenv";
         key = "";
         mode = "0400";
@@ -254,9 +257,9 @@ let
 in {
   options.services.nixpit = {
     repoSources = lib.mkOption {
-      type = lib.types.attrsOf lib.types.str;
+      type = lib.types.attrsOf lib.types.path;
       default = {};
-      description = "Locked workload repository sources (name -> store path), set by `lib.repoModule`.";
+      description = "Workload sources (name -> locked store path, set by `lib.repoModule`, or a folder in the host's flake such as `./workloads`).";
     };
     workloads = {
       containers = lib.mkOption {

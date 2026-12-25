@@ -362,12 +362,15 @@ YAML
         }).config;
         on = hostCfg { selfManaged = false; vmNetwork.dns = false; };
         off = hostCfg { enable = false; };
+        # A folder of the host's flake: its files must be readable without copying it to the store first.
+        folder = hostCfg { selfManaged = false; repoSources.local = ./templates/guests; };
         cliOf = cfg: pkgs.lib.findFirst (p: pkgs.lib.getName p == "nixpit-repo") null cfg.environment.systemPackages;
         network = (builtins.head on.virtualisation.libvirt.connections."qemu:///system".networks).definition;
       in
         assert on.services.cockpit.enable && on.virtualisation.libvirtd.enable;
         assert !(pkgs.lib.hasInfix "/var/lib/nixpit/ssh/config" on.programs.ssh.extraConfig);
         assert !off.services.cockpit.enable && !off.virtualisation.libvirtd.enable && !off.virtualisation.podman.enable;
+        assert folder.systemd.services ? homelab-compose-local;
         assert off.sops.secrets == { } && off.virtualisation.oci-containers.containers == { } && cliOf off == null;
         pkgs.runCommand "nixpit-host-flake" { nativeBuildInputs = [ pkgs.jq pkgs.libxml2 pkgs.libvirt ]; } ''
           ${cliOf on}/bin/nixpit-repo status | jq -e '.external and .repos[0].name == "test-repo"'
